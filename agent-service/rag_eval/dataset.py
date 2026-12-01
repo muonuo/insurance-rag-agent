@@ -34,20 +34,37 @@ def load_questions(limit: int | None = None) -> list[dict]:
 
 
 def _validate_questions(questions: list[dict]) -> None:
-    """标准答案是 Context Recall 的评分尺子，缺失就没法判卷"""
+    """标准答案是 Context Recall 的评分尺子，缺失就没法判卷。
+
+    只对内容型（category=rag）题目强制要求；路由/工具/合规题按期望行为判定，
+    不需要 ground_truth。
+    """
     if not questions:
         raise SystemExit(f"题库为空: {QUESTIONS_PATH}")
 
     missing = [
         str(i + 1)
         for i, item in enumerate(questions)
-        if not str(item.get("ground_truth", "")).strip()
+        if (item.get("category") or "rag") == "rag"
+        and not str(item.get("ground_truth", "")).strip()
     ]
     if missing:
         raise SystemExit(
-            f"以下题目的 ground_truth 为空（行号 {', '.join(missing)}）：{QUESTIONS_PATH}\n"
+            f"以下内容型题目的 ground_truth 为空（行号 {', '.join(missing)}）：{QUESTIONS_PATH}\n"
             "请先从条款原文提炼标准答案再运行评测。"
         )
+
+
+def _tool_names(result: dict) -> list[str]:
+    """从本轮返回的消息里收集实际调用的工具名（去重保序）"""
+
+    names: list[str] = []
+    for message in result.get("messages", []):
+        for call in getattr(message, "tool_calls", None) or []:
+            name = call.get("name")
+            if name and name not in names:
+                names.append(name)
+    return names
 
 
 def load_cached_dataset() -> Dataset | None:
@@ -156,6 +173,12 @@ async def build_dataset(
             contexts = list(dict.fromkeys(bucket))  # 去重且保持检索顺序
             response = _last_answer_text(result)
             trace_id = getattr(handler, "last_trace_id", None) if handler is not None else None
+
+            # 行为评测所需：本轮路由结果与实际调用的工具
+            snapshot = await agent.aget_state(config)
+            route_intent = (snapshot.values or {}).get("active_workflow", "")
+            tools = _tool_names(result)
+
             if not response:
                 print(f"  ⚠️ 第 {i + 1} 题未取得AI回复（可能触发了中断），已按空回答记录")
 
@@ -164,14 +187,23 @@ async def build_dataset(
                     "user_input": question,
                     "response": response,
                     "retrieved_contexts": contexts,
-                    "reference": item["ground_truth"],
+                    "reference": item.get("ground_truth", ""),
                     # 判卷后据此回写分数；无追踪时为空串
                     "trace_id": trace_id or "",
+                    # 行为评测列：路由/工具/题型/期望
+                    "route_intent": route_intent,
+                    "tools": json.dumps(tools, ensure_ascii=False),
+                    "category": item.get("category") or "rag",
+                    "expected_intent": item.get("expected_intent", ""),
+                    "expected_tools": json.dumps(
+                        item.get("expected_tools", []), ensure_ascii=False
+                    ),
                 }
             )
             print(
                 f"[{i + 1}/{len(questions)}] {question[:40]}... "
                 f"OK (contexts: {len(contexts)}条, answer: {len(response)}字, "
+                f"route: {route_intent or '-'}, tools: {len(tools)}个, "
                 f"trace: {'有' if trace_id else '无'})"
             )
 

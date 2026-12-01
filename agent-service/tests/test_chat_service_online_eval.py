@@ -1,4 +1,8 @@
-"""ChatService 在线评测接线测试：上下文捕获、回答累积、trace_id传递与失败隔离"""
+"""ChatService 在线评测接线测试：上下文捕获、已审核回答、trace_id传递与失败隔离
+
+服务层不再信任事件流里的文本：交给评测与记忆的回答取自checkpoint中经安全节点
+审核的那条消息。这里的假Agent按同一约定伪造状态（审核凭据绑定本次调用的turn_id）。
+"""
 
 import asyncio
 from types import SimpleNamespace
@@ -7,9 +11,11 @@ from uuid import uuid4
 import app.modules.chat.service as chat_service_module
 from langchain_core.messages import AIMessage
 
+from app.agents.safety import content_digest
 from app.modules.chat.schema import ChatRequest
-from app.modules.chat.service import ChatService, _AnswerBuffer
-from app.rag.capture import record_contexts
+from app.modules.chat.service import ChatService
+# 直接用core里的捕获钩子：导入 app.rag 包会在导入时连接真实Milvus
+from app.core.capture import record_contexts
 
 
 class FakeStream:
@@ -31,19 +37,51 @@ class FakeStream:
 
 
 class FakeAgent:
+    """假CompiledStateGraph：把事件流里的文本当作「已通过安全节点审核」的最终回答写进状态"""
+
     def __init__(self, stream, active_workflow="chitchat"):
         self.stream = stream
         self.updated: list[dict] = []
         self.active_workflow = active_workflow
+        self.turn_ids: list[str] = []
 
     async def astream_events(self, *args, **kwargs):
+        self.turn_ids.append(kwargs["context"].turn_id)
         return self.stream
 
     async def aupdate_state(self, config, value):
         self.updated.append(value)
 
+    def _reviewed_values(self):
+        parts: list[str] = []
+        message_id = None
+        for event in self.stream.events:
+            data = event.get("params", {}).get("data", [{}])[0]
+            if isinstance(data, AIMessage):
+                parts.append(data.text)
+                message_id = data.id or message_id
+            elif isinstance(data, dict):
+                if data.get("event") == "message-start" and data.get("id"):
+                    message_id = data["id"]
+                delta = data.get("delta")
+                if delta and delta.get("text"):
+                    parts.append(delta["text"])
+        answer = "".join(parts)
+        return {
+            "active_workflow": self.active_workflow,
+            "messages": [AIMessage(answer, id=message_id)],
+            "safety_audit": {
+                "turn_id": self.turn_ids[-1],
+                "message_id": message_id,
+                "digest": content_digest(message_id, answer),
+                "verdict": "passed",
+            },
+        }
+
     async def aget_state(self, config):
-        return SimpleNamespace(values={"active_workflow": self.active_workflow})
+        # 轮前读挂起中断时还没有本轮调用：返回空状态
+        values = self._reviewed_values() if self.turn_ids else {}
+        return SimpleNamespace(values=values, interrupts=None, tasks=())
 
 
 class FakeRepository:
@@ -86,31 +124,6 @@ def deltas(*texts):
 
 async def consume(service, request, user_id=1):
     return [item async for item in service.chat_stream(user_id, request)]
-
-
-class TestAnswerBuffer:
-    def test_deltas_joined_by_message_id(self):
-        buffer = _AnswerBuffer()
-        buffer.start("m1")
-        buffer.add_delta("你")
-        buffer.add_delta("好")
-        buffer.finish()
-        assert buffer.final_text("m1") == "你好"
-
-    def test_whole_message_overrides_same_id_deltas(self):
-        buffer = _AnswerBuffer()
-        buffer.start("m1")
-        buffer.add_delta("你")
-        buffer.add_whole(AIMessage(content="你好", id="m1"))
-        assert buffer.final_text("m1") == "你好"
-
-    def test_orphan_deltas_fallback(self):
-        buffer = _AnswerBuffer()
-        buffer.add_delta("孤立")
-        assert buffer.final_text(None) == "孤立"
-
-    def test_empty(self):
-        assert _AnswerBuffer().final_text(None) == ""
 
 
 class TestChatStreamEvalWiring:
@@ -157,7 +170,8 @@ class TestChatStreamEvalWiring:
         events = asyncio.run(consume(service, request))
         assert events[-1].event == "done"
 
-    def test_interrupt_turn_passes_flag(self, monkeypatch):
+    def test_interrupt_turn_is_not_evaluated(self, monkeypatch):
+        # 中断轮没有经过安全节点的最终回答：不送评测，只下发中断
         scheduled: list[dict] = []
         monkeypatch.setattr(chat_service_module, "create_langfuse_handler", lambda: SimpleNamespace(last_trace_id="trace-1"))
         monkeypatch.setattr(
@@ -172,8 +186,12 @@ class TestChatStreamEvalWiring:
         )
         request = ChatRequest(thread_id=uuid4(), message="推荐方案")
 
-        asyncio.run(consume(service, request))
-        assert scheduled[0]["has_interrupt"] is True
+        events = asyncio.run(consume(service, request))
+        assert scheduled == []
+        assert [(e.event, e.data) for e in events] == [
+            ("interrupt", {"plan": {}}),
+            ("done", "END"),
+        ]
 
     def test_decision_turn_passes_flag(self, monkeypatch):
         scheduled: list[dict] = []

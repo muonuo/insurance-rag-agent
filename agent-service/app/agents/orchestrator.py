@@ -41,6 +41,7 @@ async def route_node(
             update={
                 "active_workflow": "chitchat",
                 "previous_workflow": previous_workflow,
+                "route_reason": "命中寒暄固定回复",
                 "messages": [AIMessage(content=result)]
             },
             goto="safety"
@@ -49,7 +50,8 @@ async def route_node(
     return Command(
         update={
             "active_workflow": result.intent,
-            "previous_workflow": previous_workflow
+            "previous_workflow": previous_workflow,
+            "route_reason": result.reason,
         },
         goto=result.intent
     )
@@ -66,7 +68,8 @@ async def route_node(
 
 # 1.5.人工
 def human_handoff_node(state: InsuranceAgentState):
-    return {"messages": [AIMessage("你的请求已转人工，请耐心等待~~")]}
+    # 当前没有接入真实人工客服：固定话术必须如实说明，不能写成"已转人工"
+    return {"messages": [AIMessage("您的需求已记录。当前尚未接入真实人工客服，本次不会自动转接，请通过保险公司官方客服热线或线下网点处理。")]}
 
 # 1.6.fallback
 def fallback_node(state: InsuranceAgentState):
@@ -91,8 +94,9 @@ async def init_insurance_agent(checkpointer, store: BaseStore):
     builder.add_node("safety", safety_node)
 
     # 添加Edge，连Node：所有出口统一经过安全节点做合规检查；
-    # safety用Command动态路由（中危改写后→END，高危→human_handoff再回safety收尾），
-    # 因此safety不设静态出边
+    # safety用Command动态路由并签发审核凭据（对话服务只发送凭据校验通过的那条消息）：
+    # 中危改写/高危替换后都直接→END；human_handoff只承接路由直接判定的转人工意图，
+    # 其固定话术再回safety收尾，因此safety不设静态出边
     builder.add_edge(START, "route")
     builder.add_edge("recommendation_plan", "safety")
     builder.add_edge("claim", "safety")

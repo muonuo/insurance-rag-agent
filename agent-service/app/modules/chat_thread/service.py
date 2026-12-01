@@ -5,10 +5,37 @@ from langgraph.graph.state import CompiledStateGraph
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agents.memory import session_memory
+from app.agents.output_safety import (
+    BLOCKED_CONTENT,
+    BLOCKED_PLAN_NOTICE,
+    interrupt_value,
+    project_interrupt,
+    project_history_text,
+    project_payload,
+)
 from .exceptions import ChatThreadNotFound
 from .repository import ChatThreadRepository
 from .models import ChatThread
 from .schemas import ChatHistoryResponse, ChatMessageResponse
+
+
+def _project_history_text(text: str) -> str:
+    """历史assistant正文的安全投影；投影本身出错时按未通过审核处理"""
+
+    try:
+        return project_history_text(text)
+    except Exception:
+        return BLOCKED_CONTENT
+
+
+def _project_history_info(info) -> dict:
+    """历史引用信息的安全投影；投影本身出错时按未通过审核处理"""
+
+    try:
+        projected = project_payload(info)
+        return projected if isinstance(projected, dict) else {"content": BLOCKED_CONTENT}
+    except Exception:
+        return {"content": BLOCKED_CONTENT}
 
 class ChatThreadService:
 
@@ -67,28 +94,35 @@ class ChatThreadService:
         # 2.查询会话历史
         config = {"configurable": {"thread_id": thread_id}}
         state_snapshot = await self.agent.aget_state(config)
+        values = state_snapshot.values or {}
 
         # 3.取出引用信息（key为AI消息id）
-        additional_infos = state_snapshot.values.get("additional_info", {})
+        additional_infos = values.get("additional_info") or {}
 
         # 4.封装历史消息，按消息id关联引用信息
+        # 历史读取是与实时SSE同级的出口，做同样的安全投影：工具调用等中间消息不展示
+        # （其中的文本与参数没有经过安全节点），assistant正文与引用先投影再下发
         messages = []
-        for message in state_snapshot.values.get('messages', []):
+        for message in values.get('messages', []):
             # 判断类型，决定role
             if isinstance(message, HumanMessage):
                 role = "user"
             elif isinstance(message, AIMessage):
+                if message.tool_calls or not message.text:
+                    continue
                 role = "assistant"
             else:
                 continue
 
             if message.text:
+                info = additional_infos.get(message.id)
                 messages.append(
                     ChatMessageResponse(
                         id=message.id,
                         role=role,
-                        content=message.text,
-                        additional_info=additional_infos.get(message.id),
+                        # 用户输入不属于模型输出脱敏范围，原样返回
+                        content=message.text if role == "user" else _project_history_text(message.text),
+                        additional_info=_project_history_info(info) if role == "assistant" and info is not None else None,
                     )
                 )
 
@@ -102,8 +136,21 @@ class ChatThreadService:
                     interrupts = task.interrupts
                     break
 
+        # 6.未完成的确认卡片同样过安全投影：被拦截的高危方案刷新后也不能变成可操作卡片
+        interrupt = None
+        if interrupts:
+            try:
+                interrupt, blocked = project_interrupt(interrupt_value(interrupts[0]))
+            except Exception:
+                interrupt, blocked = None, True
+            if blocked:
+                interrupt = None
+                messages.append(
+                    ChatMessageResponse(id=None, role="assistant", content=BLOCKED_PLAN_NOTICE)
+                )
+
         return ChatHistoryResponse(
             thread_id = thread_id,
             messages = messages,
-            interrupt = interrupts[0].value if interrupts else None,
+            interrupt = interrupt,
         )

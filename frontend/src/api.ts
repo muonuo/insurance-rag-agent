@@ -231,7 +231,9 @@ export async function streamChat(
       'Content-Type': 'application/json',
       Authorization: `Bearer ${session.token}`,
     },
-    body: JSON.stringify({ thread_id: threadId, ...input }),
+    // client_message_id 用于后端幂等：传输层重试会复用同一份 body，
+    // 从而挡住重复执行；正常双击由 sending 状态与后端会话锁拦截
+    body: JSON.stringify({ client_message_id: crypto.randomUUID(), thread_id: threadId, ...input }),
   });
   if (!response.ok || !response.body) {
     const error = await response.json().catch(() => null);

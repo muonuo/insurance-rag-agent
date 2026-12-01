@@ -1,34 +1,9 @@
-"""RAG评测用的检索上下文捕获钩子。
+"""兼容入口：实现已迁移到 app/core/capture.py
 
-生产环境不开启捕获时，`record_contexts()` 是空操作，没有额外开销。
-评测脚本在调用 Agent 之前用 `capture_contexts()` 开启捕获，就能拿到
-工具实际喂给大模型的所有条款片段，用于计算 RAGAS 的检索类指标。
+保留此模块是为了让既有导入路径（评测脚本、检索工具）无需改动。
+新代码请直接从 app.core.capture 导入，避免为一个埋点钩子拖上向量库依赖。
 """
 
-from collections.abc import Iterator
-from contextlib import contextmanager
-from contextvars import ContextVar
+from app.core.capture import capture_contexts, record_contexts
 
-_capture_bucket: ContextVar[list[str] | None] = ContextVar(
-    "rag_eval_contexts", default=None
-)
-
-
-def record_contexts(contents: list[str]) -> None:
-    """记录一次检索命中的条款正文（仅在捕获开启时生效）"""
-
-    bucket = _capture_bucket.get()
-    if bucket is not None:
-        bucket.extend(contents)
-
-
-@contextmanager
-def capture_contexts() -> Iterator[list[str]]:
-    """开启上下文捕获，返回按命中顺序累积的列表；退出后自动关闭"""
-
-    bucket: list[str] = []
-    token = _capture_bucket.set(bucket)
-    try:
-        yield bucket
-    finally:
-        _capture_bucket.reset(token)
+__all__ = ["capture_contexts", "record_contexts"]

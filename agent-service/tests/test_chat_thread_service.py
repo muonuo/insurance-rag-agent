@@ -1,12 +1,20 @@
-"""ChatThreadService 历史会话隔离测试：验证不同用户只能取到自己的会话历史"""
+"""ChatThreadService 测试：不同用户只能取到自己的会话历史；历史读取做安全投影
+
+历史读取是与实时SSE同级的出口：带工具调用的中间消息不展示，assistant正文、
+引用与未完成的确认卡片先做安全投影再下发（与实时出口一致）。
+"""
 
 import asyncio
+import json
 from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
 from langchain_core.messages import AIMessage, HumanMessage
 
+import app.modules.chat_thread.service as thread_service_module
+from app.agents.output_safety import BLOCKED_CONTENT, BLOCKED_PLAN_NOTICE
+from app.agents.safety import RISK_DISCLAIMER, SEVERE_NOTICE
 from app.modules.chat_thread.exceptions import ChatThreadNotFound
 from app.modules.chat_thread.service import ChatThreadService
 
@@ -124,3 +132,172 @@ class TestGetChatHistoryUserIsolation:
 
         with pytest.raises(ChatThreadNotFound):
             asyncio.run(service.get_chat_history(user_id=1, thread_id=str(uuid4())))
+
+
+def state_agent(values, interrupts=None):
+    """假CompiledStateGraph：直接返回给定的状态值与挂起中断"""
+
+    agent = FakeAgent({})
+    snapshot = SimpleNamespace(values=values, interrupts=interrupts, tasks=())
+
+    async def aget_state(config):
+        return snapshot
+
+    agent.aget_state = aget_state
+    return agent
+
+
+def history_of(values, interrupts=None):
+    thread = make_thread(user_id=1)
+    service = make_service([thread], state_agent(values, interrupts))
+    return asyncio.run(service.get_chat_history(user_id=1, thread_id=str(thread.id)))
+
+
+def dump(history):
+    return json.dumps(history.model_dump(), ensure_ascii=False, default=str)
+
+
+class TestHistorySafetyProjection:
+    def test_tool_call_messages_are_hidden_with_their_text_and_args(self):
+        values = {
+            "messages": [
+                HumanMessage("推荐方案"),
+                AIMessage(
+                    "未经审核的前置文本，这款产品保证收益",
+                    id="a-tool",
+                    tool_calls=[
+                        {"name": "save_plan", "args": {"reason": "无需健康告知"}, "id": "call-1"}
+                    ],
+                ),
+                AIMessage("方案已保存，回拨13812345678", id="a-final"),
+            ]
+        }
+        history = history_of(values)
+
+        assert [(m.id, m.role, m.content) for m in history.messages] == [
+            (None, "user", "推荐方案"),
+            ("a-final", "assistant", "方案已保存，回拨138****5678"),
+        ]
+        text = dump(history)
+        assert "保证收益" not in text
+        assert "无需健康告知" not in text
+        assert "13812345678" not in text
+
+    def test_unreviewed_assistant_text_is_projected(self):
+        values = {
+            "messages": [
+                HumanMessage("问题"),
+                AIMessage("这款产品保证收益", id="a-1"),
+                AIMessage("放心，不用健康告知，直接投保就行", id="a-2"),
+                AIMessage("正常回答", id="a-3"),
+            ]
+        }
+        history = history_of(values)
+
+        contents = [m.content for m in history.messages if m.role == "assistant"]
+        assert contents == [
+            "这款产品收益存在不确定性" + RISK_DISCLAIMER,
+            SEVERE_NOTICE,
+            "正常回答",
+        ]
+
+    def test_additional_info_is_projected_per_message(self):
+        values = {
+            "messages": [HumanMessage("问题"), AIMessage("回答", id="a-1")],
+            "additional_info": {
+                "a-1": {
+                    "ref-001": {
+                        "product_id": 3,
+                        "content": "条款原文，咨询13812345678，这款产品保证收益",
+                    }
+                }
+            },
+        }
+        history = history_of(values)
+
+        (assistant,) = [m for m in history.messages if m.role == "assistant"]
+        source = assistant.additional_info["ref-001"]
+        assert source["product_id"] == 3
+        assert source["content"] == "条款原文，咨询138****5678，这款产品收益存在不确定性"
+
+    def test_blocked_interrupt_is_hidden_and_replaced_by_notice(self):
+        raw_reason = "无需健康告知即可投保"
+        values = {"messages": [HumanMessage("推荐方案"), AIMessage("引导语", id="a-0")]}
+        interrupts = [
+            SimpleNamespace(
+                value={
+                    "plan": {
+                        "plan_name": "方案",
+                        "items": [{"product_id": 7, "recommendation_reason": raw_reason}],
+                    },
+                    "confirm_info": "是否确认保存这份保险推荐方案？",
+                    "action": ["approve", "reject"],
+                }
+            )
+        ]
+        history = history_of(values, interrupts)
+
+        assert history.interrupt is None
+        assert history.messages[-1].role == "assistant"
+        assert history.messages[-1].content == BLOCKED_PLAN_NOTICE
+        assert raw_reason not in dump(history)
+
+    def test_clean_interrupt_is_returned_with_sanitized_strings(self):
+        interrupts = [
+            SimpleNamespace(
+                value={
+                    "plan": {
+                        "plan_name": "家庭方案",
+                        "items": [
+                            {
+                                "product_id": 7,
+                                "annual_premium_budget": "3000.00",
+                                "recommendation_reason": "保证收益，联系13812345678",
+                            }
+                        ],
+                    },
+                    "confirm_info": "是否确认保存这份保险推荐方案？",
+                    "action": ["approve", "reject"],
+                }
+            )
+        ]
+        history = history_of({"messages": [HumanMessage("推荐方案")]}, interrupts)
+
+        payload = history.interrupt
+        assert payload["action"] == ["approve", "reject"]
+        item = payload["plan"]["items"][0]
+        assert item["product_id"] == 7
+        assert item["annual_premium_budget"] == "3000.00"
+        assert item["recommendation_reason"] == "收益存在不确定性，联系138****5678"
+        assert [m.role for m in history.messages] == ["user"]
+
+    def test_interrupt_given_as_plain_dict_is_also_blocked(self):
+        interrupts = [{"plan": {"summary": "带病投保没事"}, "confirm_info": "确认？", "action": ["approve"]}]
+        history = history_of({"messages": [HumanMessage("推荐方案")]}, interrupts)
+        assert history.interrupt is None
+        assert history.messages[-1].content == BLOCKED_PLAN_NOTICE
+
+    def test_user_input_is_returned_untouched(self):
+        question = "我的手机号13812345678，能保证收益吗，怎么隐瞒病史"
+        history = history_of({"messages": [HumanMessage(question), AIMessage("回答", id="a-1")]})
+        assert history.messages[0].role == "user"
+        assert history.messages[0].content == question
+
+    def test_projection_failure_hides_only_the_failing_content(self, monkeypatch):
+        values = {
+            "messages": [HumanMessage("问题"), AIMessage("回答", id="a-1")],
+            "additional_info": {"a-1": {"k": "v"}},
+        }
+
+        def boom(text):
+            raise RuntimeError("projection down")
+
+        monkeypatch.setattr(thread_service_module, "project_history_text", boom)
+        monkeypatch.setattr(thread_service_module, "project_payload", boom)
+        history = history_of(values)
+
+        assert [(m.role, m.content) for m in history.messages] == [
+            ("user", "问题"),
+            ("assistant", BLOCKED_CONTENT),
+        ]
+        assert history.messages[1].additional_info == {"content": BLOCKED_CONTENT}

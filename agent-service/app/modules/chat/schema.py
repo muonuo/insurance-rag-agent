@@ -10,6 +10,8 @@ class ChatRequest(BaseModel):
     thread_id: UUID
     message: str | None = Field(default=None, min_length=1)
     decision: dict[str, Any] | None = None
+    # 前端为每条用户消息生成的唯一id：重试时保持不变，用于挡住重复提交
+    client_message_id: str | None = Field(default=None, max_length=64)
 
     @model_validator(mode="after")
     def check_message_or_decision(self):

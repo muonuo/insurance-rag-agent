@@ -1,5 +1,5 @@
 from dataclasses import dataclass
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Literal, TypedDict
 
 from langgraph.graph import MessagesState
 from pydantic import BaseModel, Field
@@ -28,9 +28,26 @@ class InsuranceAgentContext:
     user_id: int
     # 会话id：会话短期记忆（Redis缓存+摘要压缩）按它隔离
     thread_id: str | None = None
+    # 本轮随机标识：由对话服务在每次调用前生成，安全节点把它写进审核凭据，
+    # 服务层只认与本次 turn_id 一致的凭据，旧轮次的凭据不能冒充本轮结果
+    turn_id: str | None = None
 
 
 AdditionalInfo = dict[str, Any]
+
+
+class SafetyAudit(TypedDict):
+    """安全节点为「本轮最终回答」签发的审核凭据（每轮覆盖，只保留最近一轮）
+
+    - turn_id：本轮随机标识，与旧历史严格区分
+    - message_id / digest：被审核的消息ID与内容摘要，内容在审核后被改动即失效
+    - verdict：passed（原文放行）/ rewritten（原位改写）/ replaced（高危整条替换）
+    """
+
+    turn_id: str | None
+    message_id: str
+    digest: str
+    verdict: Literal["passed", "rewritten", "replaced"]
 
 
 def merge_additional_info(
@@ -55,6 +72,8 @@ class InsuranceAgentState(MessagesState):
 
     previous_workflow: Intent
     active_workflow: Intent
+    # 路由判定理由：写入trace后，bad-case归因能区分"路由错了"还是"检索错了"
+    route_reason: str
     # 记录AI回答中的引用来源信息，key为AI消息id
     additional_info: Annotated[
         dict[str, AdditionalInfo],
@@ -65,3 +84,5 @@ class InsuranceAgentState(MessagesState):
         dict[str, str],
         merge_trace_ids,
     ]
+    # 最近一轮最终回答的审核凭据；服务层只发送凭据校验通过的那条消息
+    safety_audit: SafetyAudit

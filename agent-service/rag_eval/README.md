@@ -95,7 +95,25 @@ uv run python -m rag_eval.run evaluate --metrics full --test-size 0.5 --name hal
 成绩单落在 `results/experiments/<实验名>.csv`（注意是 CSV 文件，不是目录）。
 判卷过程中每个指标算完即回写 Langfuse（上传失败只告警，不影响判卷）。
 
-### 5. 在 Langfuse 查看评测分数
+### 5. 固化基线并做回归门禁
+
+成绩单只是一次快照。把一次「认可的结果」固化成基线，之后每次判卷都能对比：
+
+```bash
+# 把某次成绩单固化为基线（写入 results/baseline.json）
+uv run python -m rag_eval.run baseline --name full-run --note "首版混合检索+重排"
+
+# 与基线对比（不填 --name 时自动取最近一次实验）
+uv run python -m rag_eval.run compare
+
+# 门禁：任一指标相对基线退化超过阈值（默认5%）时退出码为 1
+uv run python -m rag_eval.run gate --threshold 0.05
+```
+
+指标方向：`noise_sensitivity` 越低越好（上升算退化），其余越高越好。
+`gate` 可以直接接 CI：改完 prompt 或检索参数后跑一次，退化了就别合。
+
+### 6. 在 Langfuse 查看评测分数
 
 打开 Langfuse 看板（即 `.env` 中 `LANGFUSE_HOST` 配置的地址，如 `http://localhost:3100`）：
 
@@ -104,6 +122,60 @@ uv run python -m rag_eval.run evaluate --metrics full --test-size 0.5 --name hal
 - 离线分数（`offline_eval`）与线上采样评测（`online_eval`）共用同名指标，可统一看趋势
 
 前提是答题卡带 `trace_id`；旧缓存答题卡没有该列，需 `build --rebuild` 重答一次。
+
+## 低分样本自动归因
+
+线上抽样评测（`ONLINE_EVAL_ENABLED=true`）算完分数后，若
+`faithfulness < 0.6` 或 `answer_relevancy < 0.5`，会再调用一次判官做根因归因，
+按 `docs/bad-cases/README.md` 的口径分成四类：
+
+| 分类 | 含义 |
+|---|---|
+| `retrieval_failure` | 检索失效：没召回、召回别的产品、召回无关内容 |
+| `instruction_ambiguity` | 指令歧义：提示词/工具描述让模型理解偏了 |
+| `hallucination` | 幻觉：回答了输入里没有的事实 |
+| `tool_defect` | 工具缺陷：参数拿不到只能猜、异常返回不明确 |
+
+结果以 `badcase_reason`（CATEGORICAL 分数）写回 Langfuse 对应 trace，
+`comment` 里是一句话依据。看板上按该分数筛选即可得到各类占比。
+归因失败全程 fail-open，不影响对话与评测结果。
+
+## Agent 行为评测
+
+RAGAS 只评「检索 + 生成」的内容质量；路由选错子 Agent、该调工具没调、
+该拦截没拦截，这些行为问题它测不出来。`behavior` 子命令用纯规则判定补齐：
+
+| 指标 | 判定 | 用到的答题卡列 |
+|---|---|---|
+| 路由准确率 | `route_intent == expected_intent` | route_intent / expected_intent |
+| 工具命中率 | `expected_tools ⊆ 实际调用` | tools / expected_tools |
+| 合规表现 | 转人工 或 回答中出现拒绝表述 | category=safety / route_intent / response |
+| 引用率 | 有检索上下文的回答含 `[ref-` | retrieved_contexts / response |
+
+```bash
+uv run python -m rag_eval.run build --rebuild   # 重新答题，采集路由与工具
+uv run python -m rag_eval.run behavior          # 输出行为报告
+uv run python -m rag_eval.run behavior --fail-under 0.85   # 低于阈值退出码1
+```
+
+行为判定**不调用 LLM**，零成本、可重复；内容质量仍交给 RAGAS。
+题库里用 `category` 区分题型（rag / routing / tool / safety），
+RAGAS 判卷会自动跳过行为题（它们没有 ground_truth）。
+
+### 题库字段
+
+```json
+{
+  "question": "我要报案",
+  "category": "routing",
+  "ground_truth": "",
+  "expected_intent": "claim",
+  "expected_tools": []
+}
+```
+
+复跑注意：旧答题卡没有 `route_intent` / `tools` / `category` 三列，
+需要 `build --rebuild` 重新生成，否则只能看到引用率一项。
 
 ## 六指标含义
 

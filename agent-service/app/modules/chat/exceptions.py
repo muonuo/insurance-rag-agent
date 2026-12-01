@@ -1,6 +1,22 @@
 from app.core.exceptions import ApplicationError
 
 
+class ThreadBusyError(ApplicationError):
+    """同一会话已有请求在处理：并发执行会互相覆盖checkpointer状态"""
+
+    status_code: int = 409
+    code: str = "THREAD_BUSY"
+    message: str = "当前会话正在处理上一条消息，请稍候再试"
+
+
+class DuplicateRequestError(ApplicationError):
+    """同一client_message_id在幂等窗口内已受理过"""
+
+    status_code: int = 409
+    code: str = "DUPLICATE_REQUEST"
+    message: str = "该消息已提交，请勿重复发送"
+
+
 class FeedbackTargetNotFound(ApplicationError):
     """目标消息不存在或不支持反馈（较早的消息/该轮未产生trace）"""
 

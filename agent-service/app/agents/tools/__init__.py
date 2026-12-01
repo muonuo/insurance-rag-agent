@@ -9,8 +9,10 @@ from .clause import retrieve_insurance_clause
 from .plan import query_user_plans, save_insurance_plan
 from .product import query_candidate_products
 from .profile import get_user_profile, save_user_profile
+from .quote import calculate_premium
 
 __all__ = [
+    "calculate_premium",
     "get_user_profile",
     "query_candidate_products",
     "query_user_claims",

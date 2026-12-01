@@ -36,6 +36,12 @@ MAX_PENDING_TASKS = 20          # 单进程待执行评测上限，防止积压
 MAX_CONTEXT_CHARS = 20_000      # 送判官的上下文总字符上限
 JUDGE_RETRY_COOLDOWN_SECONDS = 300.0
 
+# 低于阈值的样本触发 bad-case 归因：只有明显有问题的样本才值得多花一次判官调用
+BAD_CASE_THRESHOLDS = {
+    SCORE_FAITHFULNESS: 0.6,
+    SCORE_ANSWER_RELEVANCY: 0.5,
+}
+
 
 @dataclass(frozen=True, slots=True)
 class _Judges:
@@ -201,6 +207,8 @@ async def evaluate_turn(
     trace_id: str,
     user_id: int,
     thread_id: str,
+    route_intent: str | None = None,
+    route_reason: str | None = None,
     client: Any | None = None,
 ) -> dict[str, float]:
     """计算并上传单个对话轮的评测分数；返回成功上传的指标"""
@@ -270,6 +278,24 @@ async def evaluate_turn(
         except Exception:
             logger.exception("Langfuse client不可用，分数未上传", trace_id=trace_id)
 
+    # 低分样本自动归因：定位是检索、提示词还是工具的问题
+    low_metrics = [
+        name
+        for name, value in scores.items()
+        if value < BAD_CASE_THRESHOLDS.get(name, 0.0)
+    ]
+    if low_metrics:
+        await _attribute_badcase(
+            user_input=user_input,
+            answer=answer,
+            contexts=prepared,
+            trace_id=trace_id,
+            route_intent=route_intent,
+            route_reason=route_reason,
+            low_metrics=low_metrics,
+            client=client,
+        )
+
     logger.info(
         "在线评测完成",
         trace_id=trace_id,
@@ -281,6 +307,48 @@ async def evaluate_turn(
         duration_ms=round((time.perf_counter() - started) * 1000, 1),
     )
     return scores
+
+
+async def _attribute_badcase(
+    *,
+    user_input: str,
+    answer: str,
+    contexts: list[str],
+    trace_id: str,
+    route_intent: str | None,
+    route_reason: str | None,
+    low_metrics: list[str],
+    client: Any | None,
+) -> None:
+    """对低分样本做根因归因并写回 trace；任何失败都不影响评测结果"""
+
+    try:
+        from app.evaluation.badcase import attribute, upload
+
+        result = await attribute(
+            user_input=user_input,
+            answer=answer,
+            contexts=contexts,
+            route_intent=route_intent,
+            route_reason=route_reason,
+        )
+        if result is None:
+            return
+
+        if client is None:
+            from langfuse import get_client
+
+            client = get_client()
+        upload(result, trace_id, client=client)
+        logger.info(
+            "Bad-case归因完成",
+            trace_id=trace_id,
+            reason=result.reason,
+            confidence=round(result.confidence, 3),
+            low_metrics=low_metrics,
+        )
+    except Exception:
+        logger.exception("Bad-case归因失败，已忽略", trace_id=trace_id)
 
 
 # ---------- 调度与守卫 ----------
@@ -316,6 +384,8 @@ def maybe_schedule_eval(
     thread_id: str,
     has_interrupt: bool,
     is_decision: bool,
+    route_intent: str | None = None,
+    route_reason: str | None = None,
 ) -> asyncio.Task[None] | None:
     """守卫通过则把评测投递到后台任务；本函数绝不抛出异常"""
 
@@ -360,6 +430,8 @@ def maybe_schedule_eval(
                 trace_id=trace_id,
                 user_id=user_id,
                 thread_id=thread_id,
+                route_intent=route_intent,
+                route_reason=route_reason,
             ),
             name=f"online-eval-{trace_id}",
         )

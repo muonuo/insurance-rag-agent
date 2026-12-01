@@ -6,6 +6,7 @@ from app.core.config import settings
 from app.core.logging import get_logger
 from .memory import SessionMemoryMiddleware, session_memory
 from .tools import (
+    calculate_premium,
     get_user_profile,
     query_candidate_products,
     query_user_plans,
@@ -26,6 +27,7 @@ SYSTEM_PROMPT = """
 - 给用户推荐保险方案时，必须先查询候选产品，根据用户画像，推荐合适的保险组合，再调用工具保存方案。
 - 只有当用户主动提到之前保存过的方案（如“我之前存的方案”“上次推荐的”“我的方案”）时，才调用query_user_plans查询；用户没有提到时不要主动查询。
 - 回答保险产品的条款问题时，必须先调用retrieve_insurance_clause查询对应产品的保险条款，再根据检索结果回答。
+- 用户询问保费、多少钱、价格或要求测算时，必须先调用calculate_premium按费率表计算。不得自行估算，也不得用产品的最低/最高参考保费代替。工具提示缺少哪些信息时，逐项向用户追问，不要假设默认值。
 - 调用retrieve_insurance_clause时必须把用户所说的产品全名填入product_name，由工具解析产品ID；不要猜测或编造product_id。工具提示没有找到该产品时，如实告知用户并请其确认产品名称，不要改用猜测的ID再次检索。
 - 你的回答必须是基于检索到的保险条款，不要编造保险条款中没有的信息。如果没有相关条款，如实告知用户。
 - 回答中的每个事实陈述必须紧跟[source_id]的引用标记。例如：这款产品的等待期为180天。[ref-001]
@@ -51,6 +53,7 @@ async def init_insurance_advisor() -> CompiledStateGraph:
             query_candidate_products,
             query_user_plans,
             retrieve_insurance_clause,
+            calculate_premium,
             save_insurance_plan,
         ],
         checkpointer=True,

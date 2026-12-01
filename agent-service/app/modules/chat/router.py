@@ -30,9 +30,11 @@ async def chat(
     user_id: Annotated[int, Depends(get_current_user_id)],
     service: ChatService=Depends(get_chat_service)
 ):
-    # Generator, 用yield不断生成内容，形成动态列表
-    async for sse in service.chat_stream(user_id, request):
-        yield sse
+    # 校验（会话归属/并发/幂等）必须在返回响应对象之前完成：
+    # SSE 先发送200响应头再迭代生成器，生成器里抛异常客户端只会看到断流，
+    # 拿不到 404/409，因此这里把校验提到响应构造之前。
+    lease = await service.begin_turn(user_id, request)
+    return EventSourceResponse(service.stream_turn(user_id, request, lease))
 
 
 @router.delete("/profile", status_code=204)

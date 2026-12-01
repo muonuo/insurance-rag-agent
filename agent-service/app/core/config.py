@@ -125,6 +125,20 @@ class SessionMemorySettings(EnvSettings):
     recent_messages: int = Field(alias="SESSION_MEMORY_RECENT_MESSAGES", default=10)
 
 
+class ChatGuardSettings(EnvSettings):
+    """对话并发保护：同一会话同时只跑一轮，并挡住客户端重试造成的重复提交"""
+
+    enabled: bool = Field(alias="CHAT_GUARD_ENABLED", default=True)
+    # 与检索缓存共用同一个Redis实例即可
+    redis_url: str = Field(
+        alias="CHAT_GUARD_REDIS_URL", default="redis://localhost:6380/0"
+    )
+    # 会话锁TTL（秒）：覆盖一次正常对话耗时，超时自动释放避免死锁
+    lock_ttl: int = Field(alias="CHAT_GUARD_LOCK_TTL", default=120)
+    # 幂等键TTL（秒）：窗口内同一client_message_id只受理一次
+    idempotency_ttl: int = Field(alias="CHAT_GUARD_IDEMPOTENCY_TTL", default=600)
+
+
 class SecuritySettings(EnvSettings):
     """安全认证相关设置"""
     # 开发环境默认密钥，生产环境必须在.env中配置JWT_SECRET
@@ -155,6 +169,7 @@ class Settings(BaseSettings):
     observability: ObservabilitySettings = Field(default_factory=ObservabilitySettings)
     online_eval: OnlineEvalSettings = Field(default_factory=OnlineEvalSettings)
     session_memory: SessionMemorySettings = Field(default_factory=SessionMemorySettings)
+    chat_guard: ChatGuardSettings = Field(default_factory=ChatGuardSettings)
     security: SecuritySettings = Field(default_factory=SecuritySettings)
 
     @model_validator(mode="after")

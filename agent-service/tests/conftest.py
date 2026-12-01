@@ -13,3 +13,7 @@ os.environ.setdefault("APP_DEBUG", "true")
 os.environ.setdefault("JWT_SECRET", "unit-test-secret-do-not-use-in-production")
 # 单测不连真实Redis：会话记忆默认关闭，需要时在用例里单独构造实例
 os.environ.setdefault("SESSION_MEMORY_ENABLED", "false")
+# 会话锁同理：默认关闭，锁的行为在 test_chat_guard.py 里用 FakeRedis 单独验证
+os.environ.setdefault("CHAT_GUARD_ENABLED", "false")
+# 单测不连真实Langfuse：默认关闭，需要时在用例里单独覆盖 settings
+os.environ.setdefault("LANGFUSE_ENABLED", "false")

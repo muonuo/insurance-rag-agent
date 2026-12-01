@@ -19,6 +19,7 @@ from app.modules.product import models as _product_models  # noqa: E402,F401
 from app.modules.chat_thread import models as _chat_thread_models  # noqa: E402,F401
 from app.modules.insurance_plan import models as _insurance_plan_models  # noqa: E402,F401
 from app.modules.claim import models as _claim_models  # noqa: E402,F401
+from app.modules.pricing import models as _pricing_models  # noqa: E402,F401
 
 # 1. 数据库连接地址
 if not settings.db or not settings.db.url:
