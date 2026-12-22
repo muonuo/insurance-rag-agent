@@ -158,6 +158,8 @@ flowchart LR
 
 ### Agent 行为表现
 
+![Agent 行为评测通过率，路由 18/20、工具 10/12、报价 1/1、合规 3/3、引用 9/9](docs/assets/agent-behavior-evaluation.png)
+
 | Agent 行为指标 | 通过题数 | 通过率 |
 | --- | ---: | ---: |
 | 路由匹配 | 18 / 20 | 90.0% |
