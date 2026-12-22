@@ -1,8 +1,8 @@
 import time
 import uuid
 from collections.abc import AsyncIterator
+from contextlib import aclosing
 from dataclasses import dataclass, field
-from functools import partial
 from typing import Any
 
 from fastapi.sse import ServerSentEvent
@@ -13,6 +13,7 @@ from langgraph.types import Command
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agents.memory import session_memory
+from app.agents.progress import PROGRESS_STAGES
 from app.agents.output_safety import (
     BLOCKED_PLAN_NOTICE,
     EMPTY_ANSWER_NOTICE,
@@ -82,6 +83,8 @@ class _TurnStatus:
     retryable: bool = False
     effects_possible: bool = False
     reason: str = "completed"
+    # 本轮最后一条进度阶段：只去掉连续重复；检索→计算→再次检索仍允许更新
+    last_progress_stage: str | None = None
 
     def fail(self, reason: str, *, retryable: bool) -> None:
         self.failed = True
@@ -137,17 +140,23 @@ class ChatService:
 
         status = _TurnStatus()
         completed = False
+        events = self._stream_turn(user_id, request, status)
         try:
-            async for event in self._stream_turn(user_id, request, status):
+            async for event in events:
                 yield event
             completed = not status.failed
         finally:
-            rollback = (
-                not completed
-                and not status.effects_possible
-                and (not status.failed or status.retryable)
-            )
-            await chat_guard.release(lease, rollback_idempotency=rollback)
+            # 客户端断开时显式关闭生成器链（最终会中止底层Graph事件流），
+            # 再归还租约：已启动Graph的失败/取消保留幂等键
+            try:
+                await events.aclose()
+            finally:
+                rollback = (
+                    not completed
+                    and not status.effects_possible
+                    and (not status.failed or status.retryable)
+                )
+                await chat_guard.release(lease, rollback_idempotency=rollback)
 
     async def chat_stream(
         self,
@@ -157,8 +166,12 @@ class ChatService:
         """兼容入口：内部完成校验与租约管理（供既有调用方与测试使用）"""
 
         lease = await self.begin_turn(user_id, request)
-        async for event in self.stream_turn(user_id, request, lease):
-            yield event
+        events = self.stream_turn(user_id, request, lease)
+        try:
+            async for event in events:
+                yield event
+        finally:
+            await events.aclose()
 
     async def _pending_interrupt(self, config: dict) -> Any | None:
         """返回线程上挂起的中断载荷；没有挂起中断时返回None"""
@@ -180,13 +193,16 @@ class ChatService:
         user_id: int,
         thread_id: str,
         turn_id: str,
+        outcome: _RunOutcome,
         handler: Any | None = None,
         status: _TurnStatus | None = None,
-    ) -> _RunOutcome:
-        """跑完一次Graph调用：只收集token用量、附加信息与中断，不转发任何生成内容
+    ) -> AsyncIterator[ServerSentEvent]:
+        """跑一次Graph调用：收集用量/附加信息/中断，实时转发白名单进度
 
-        事件流里的token、工具前置文本、工具参数一律不出口；最终回答在调用结束后
-        从checkpoint读取并校验审核凭据。任何异常都只记为失败，不带出异常原文。
+        事件流里的token、工具前置文本、工具参数一律不出口；进度只发送固定的
+        stage 字段（未知阶段与额外字段都被丢弃）。最终回答在调用结束后从
+        checkpoint读取并校验审核凭据。任何异常只记为失败，不带出异常原文。
+        生成器被提前关闭时，finally 会中止底层事件流。
         """
 
         # Graph 一旦开始执行，工具就可能已产生业务副作用：此时失败/取消都不能
@@ -194,7 +210,6 @@ class ChatService:
         if status is not None:
             status.effects_possible = True
 
-        outcome = _RunOutcome()
         stream: Any = None
         try:
             stream = await self.agent.astream_events(
@@ -216,12 +231,21 @@ class ChatService:
                         usage = item.get("usage") or {}
                         outcome.usage["input_tokens"] += usage.get("input_tokens") or 0
                         outcome.usage["output_tokens"] += usage.get("output_tokens") or 0
-                elif (
-                    method == "custom"
-                    and isinstance(data, dict)
-                    and data.get("type") == "additional_info"
-                ):
-                    outcome.refs.append(data.get("data"))
+                elif method == "custom" and isinstance(data, dict):
+                    kind = data.get("type")
+                    if kind == "additional_info":
+                        outcome.refs.append(data.get("data"))
+                    elif kind == "progress":
+                        stage = data.get("stage")
+                        # 只认白名单阶段；额外字段一律不转发
+                        if isinstance(stage, str) and stage in PROGRESS_STAGES:
+                            if status is not None:
+                                if status.last_progress_stage == stage:
+                                    continue
+                                status.last_progress_stage = stage
+                            yield ServerSentEvent(
+                                data={"stage": stage}, event="progress"
+                            )
                 # 只取第一个非空trace_id：根run先出现，避免被子图run覆盖
                 if outcome.trace_id is None and handler is not None:
                     outcome.trace_id = getattr(handler, "last_trace_id", None)
@@ -231,7 +255,7 @@ class ChatService:
             logger.exception("对话轮生成失败，已关闭出口", error_type=type(exc).__name__)
             outcome.ok = False
         finally:
-            # v3事件流建议显式收尾：出错时释放底层图迭代器（正常结束后为空操作）
+            # v3事件流建议显式收尾：出错/被提前关闭时释放底层图迭代器（正常结束后为空操作）
             abort = getattr(stream, "abort", None)
             if abort is not None:
                 try:
@@ -241,7 +265,6 @@ class ChatService:
         # 流结束兜底（例如handler在首个事件之后才写入trace_id）
         if outcome.trace_id is None and handler is not None:
             outcome.trace_id = getattr(handler, "last_trace_id", None)
-        return outcome
 
     async def _stream_turn(
         self,
@@ -306,32 +329,54 @@ class ChatService:
             return
 
         # 捕获检索上下文必须包住事件流的创建和消费，否则工具里record_contexts是空操作
-        run = partial(
-            self._execute,
-            config=config,
-            user_id=user_id,
-            thread_id=thread_id,
-            turn_id=turn_id,
-            status=status,
-        )
+        def execution(graph_input: Any, outcome: _RunOutcome, handler: Any | None = None):
+            return self._execute(
+                graph_input,
+                config,
+                user_id=user_id,
+                thread_id=thread_id,
+                turn_id=turn_id,
+                outcome=outcome,
+                handler=handler,
+                status=status,
+            )
+
         outcome = _RunOutcome()
         with capture_contexts() as captured_contexts:
             if blocked_pending:
-                outcome = await run(Command(resume=BLOCKED_PLAN_REJECTION))
+                # 显式关闭本次事件流，客户端断开时也能中止底层Graph并走到后面的租约释放
+                async with aclosing(
+                    execution(Command(resume=BLOCKED_PLAN_REJECTION), outcome)
+                ) as progress_events:
+                    async for event in progress_events:
+                        yield event
             if not blocked_pending or outcome.ok:
                 if request.decision:
                     # 被拦截方案的确认请求已按"拒绝"了结，上面那次调用的回答就是本轮回答
                     if not blocked_pending:
-                        outcome = await run(
-                            Command(resume=request.decision), handler=langfuse_handler
-                        )
+                        outcome = _RunOutcome()
+                        async with aclosing(
+                            execution(
+                                Command(resume=request.decision),
+                                outcome,
+                                langfuse_handler,
+                            )
+                        ) as progress_events:
+                            async for event in progress_events:
+                                yield event
                     else:
                         outcome.trace_id = getattr(langfuse_handler, "last_trace_id", None)
                 else:
-                    outcome = await run(
-                        {"messages": [HumanMessage(request.message)]},
-                        handler=langfuse_handler,
-                    )
+                    outcome = _RunOutcome()
+                    async with aclosing(
+                        execution(
+                            {"messages": [HumanMessage(request.message)]},
+                            outcome,
+                            langfuse_handler,
+                        )
+                    ) as progress_events:
+                        async for event in progress_events:
+                            yield event
         # with退出后列表仍可用（capture_contexts只重置ContextVar，不清理bucket）
         contexts = list(dict.fromkeys(captured_contexts))
 

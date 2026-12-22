@@ -10,6 +10,7 @@ from decimal import Decimal
 from langchain.tools import tool
 from pydantic import ValidationError
 
+from app.agents.progress import emit_progress
 from app.modules.pricing import PricingService, QuoteParams, RateRepository
 from app.modules.pricing.exceptions import QuoteError
 
@@ -96,6 +97,8 @@ async def calculate_premium(
             )
 
         service = PricingService(RateRepository(session))
+        # 参数与产品都确认后、真正按费率表试算时才报告计算进度
+        emit_progress("calculation")
         try:
             result = await service.quote(product, params)
         except QuoteError as exc:

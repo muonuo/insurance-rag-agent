@@ -6,6 +6,7 @@ import type {
   InsuranceCategory,
   PlanInterrupt,
   Product,
+  ProgressStage,
   RegisterPayload,
   UserSummary,
 } from './types';
@@ -19,6 +20,14 @@ export class ApiError extends Error {
   ) {
     super(message);
     this.name = 'ApiError';
+  }
+}
+
+// 流在收到后端 done 事件前结束：连接提前断开，回答可能不完整
+export class StreamInterruptedError extends Error {
+  constructor(message = '连接中断，回复可能不完整，请稍后重试') {
+    super(message);
+    this.name = 'StreamInterruptedError';
   }
 }
 
@@ -176,8 +185,12 @@ export function createChatThread(session: AuthSession, title = '保险咨询'): 
   });
 }
 
-export function getChatHistory(session: AuthSession, threadId: string): Promise<ChatHistory> {
-  return agentRequest<ChatHistory>(`/chat-threads/${threadId}/messages`, session);
+export function getChatHistory(
+  session: AuthSession,
+  threadId: string,
+  signal?: AbortSignal,
+): Promise<ChatHistory> {
+  return agentRequest<ChatHistory>(`/chat-threads/${threadId}/messages`, session, { signal });
 }
 
 export function renameChatThread(
@@ -214,27 +227,46 @@ export async function sendChatFeedback(
   });
 }
 
+interface StreamChatHandlers {
+  onMessage: (chunk: string) => void;
+  onMeta?: (meta: { message_id?: string }) => void;
+  onAdditionalInfo?: (info: unknown) => void;
+  onInterrupt?: (interrupt: PlanInterrupt) => void;
+  onProgress?: (stage: ProgressStage) => void;
+  onDone?: () => void;
+}
+
+function isAbortError(reason: unknown): boolean {
+  return (
+    (reason instanceof DOMException && reason.name === 'AbortError') ||
+    (typeof reason === 'object' && reason !== null && (reason as { name?: unknown }).name === 'AbortError')
+  );
+}
+
 export async function streamChat(
   session: AuthSession,
   threadId: string,
   input: { message?: string; decision?: Record<string, unknown> },
-  handlers: {
-    onMessage: (chunk: string) => void;
-    onMeta?: (meta: { message_id?: string }) => void;
-    onAdditionalInfo?: (info: unknown) => void;
-    onInterrupt?: (interrupt: PlanInterrupt) => void;
-  },
+  handlers: StreamChatHandlers,
+  options?: { signal?: AbortSignal },
 ): Promise<void> {
-  const response = await fetch(`${API_BASE}/chat`, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${session.token}`,
-    },
-    // client_message_id 用于后端幂等：传输层重试会复用同一份 body，
-    // 从而挡住重复执行；正常双击由 sending 状态与后端会话锁拦截
-    body: JSON.stringify({ client_message_id: crypto.randomUUID(), thread_id: threadId, ...input }),
-  });
+  let response: Response;
+  try {
+    response = await fetch(`${API_BASE}/chat`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${session.token}`,
+      },
+      signal: options?.signal,
+      // client_message_id 用于后端幂等：传输层重试会复用同一份 body，
+      // 从而挡住重复执行；正常双击由 sending 状态与后端会话锁拦截
+      body: JSON.stringify({ client_message_id: crypto.randomUUID(), thread_id: threadId, ...input }),
+    });
+  } catch (reason) {
+    if (isAbortError(reason)) throw reason;
+    throw new StreamInterruptedError();
+  }
   if (!response.ok || !response.body) {
     const error = await response.json().catch(() => null);
     throw new ApiError(error?.detail ?? error?.message ?? '消息发送失败，请稍后重试', response.status);
@@ -243,38 +275,63 @@ export async function streamChat(
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
   let buffer = '';
-  while (true) {
-    const { value, done } = await reader.read();
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
-    const parts = buffer.split(/\r?\n\r?\n/);
-    buffer = parts.pop() ?? '';
-    parts.forEach((eventText) => handleSseEvent(eventText, handlers));
+  let receivedDone = false;
+  const dispatch = (eventText: string) => {
+    if (receivedDone) return;
+    if (handleSseEvent(eventText, handlers)) {
+      receivedDone = true;
+    }
+  };
+  try {
+    while (true) {
+      let chunk: ReadableStreamReadResult<Uint8Array>;
+      try {
+        chunk = await reader.read();
+      } catch (reason) {
+        if (isAbortError(reason)) throw reason;
+        throw new StreamInterruptedError();
+      }
+      const { value, done } = chunk;
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const parts = buffer.split(/\r?\n\r?\n/);
+      buffer = parts.pop() ?? '';
+      parts.forEach(dispatch);
+      if (receivedDone) {
+        await reader.cancel().catch(() => undefined);
+        break;
+      }
+    }
+    if (!receivedDone) {
+      buffer += decoder.decode();
+      if (buffer.trim()) {
+        dispatch(buffer);
+      }
+    }
+  } finally {
+    reader.releaseLock();
   }
-  if (buffer.trim()) {
-    handleSseEvent(buffer, handlers);
+  if (!receivedDone) {
+    throw new StreamInterruptedError();
   }
 }
 
-function handleSseEvent(
-  eventText: string,
-  handlers: {
-    onMessage: (chunk: string) => void;
-    onMeta?: (meta: { message_id?: string }) => void;
-    onAdditionalInfo?: (info: unknown) => void;
-    onInterrupt?: (interrupt: PlanInterrupt) => void;
-  },
-) {
+// 返回 true 表示收到后端结束标识 done
+function handleSseEvent(eventText: string, handlers: StreamChatHandlers): boolean {
   const lines = eventText.split(/\r?\n/);
   const event = lines.find((line) => line.startsWith('event:'))?.slice(6).trim();
   const data = lines
     .filter((line) => line.startsWith('data:'))
     .map((line) => line.slice(5).trimStart())
     .join('\n');
-  if (!data) return;
+  if (!data) return false;
+  if (event === 'done') {
+    handlers.onDone?.();
+    return true;
+  }
   if (event === 'message') {
     handlers.onMessage(parseSseMessage(data));
-    return;
+    return false;
   }
   if (event === 'meta') {
     // 本轮AI消息id，前端反馈时带上它定位消息
@@ -283,16 +340,38 @@ function handleSseEvent(
     } catch {
       // 非法meta直接忽略，不影响消息流
     }
-    return;
+    return false;
   }
   if (event === 'interrupt') {
     const interrupt = parseInterrupt(data);
     if (interrupt) handlers.onInterrupt?.(interrupt);
-    return;
+    return false;
   }
   if (event === 'additional_info') {
     handlers.onAdditionalInfo?.(parseJsonLike(data) ?? data);
   }
+  if (event === 'progress') {
+    // 二次白名单：未知阶段与额外字段一律忽略
+    const stage = parseProgressStage(data);
+    if (stage) handlers.onProgress?.(stage);
+  }
+  return false;
+}
+
+const PROGRESS_STAGES: readonly string[] = [
+  'processing',
+  'retrieval',
+  'calculation',
+  'review',
+];
+
+function parseProgressStage(data: string): ProgressStage | null {
+  const parsed = parseJsonLike(data);
+  if (!parsed || typeof parsed !== 'object') return null;
+  const stage = (parsed as { stage?: unknown }).stage;
+  return typeof stage === 'string' && PROGRESS_STAGES.includes(stage)
+    ? (stage as ProgressStage)
+    : null;
 }
 
 function parseSseMessage(data: string): string {

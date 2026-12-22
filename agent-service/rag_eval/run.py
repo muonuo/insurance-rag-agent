@@ -150,22 +150,44 @@ def _resolve_experiment(name: str | None) -> str:
 
 
 def cmd_baseline(args) -> None:
-    from rag_eval.baseline import read_experiment, save_baseline
+    from rag_eval.baseline import (
+        EvalValidationError,
+        read_experiment,
+        save_baseline,
+    )
 
-    metrics = read_experiment(args.name)
-    path = save_baseline(args.name, metrics, note=args.note)
-    print(f"基线已固化: {path}")
-    for name, summary in sorted(metrics.items()):
+    try:
+        report = read_experiment(args.name)
+        path = save_baseline(args.name, report, note=args.note)
+    except EvalValidationError as exc:
+        print("成绩无效，拒绝固化基线：")
+        for problem in exc.problems:
+            print(f"- {problem}")
+        raise SystemExit(1)
+    print(f"基线已固化: {path}（题目数 {len(report.question_ids)}）")
+    for name, summary in sorted(report.metrics.items()):
         print(f"  {name:<24}{summary.mean:.4f}  (n={summary.count})")
 
 
 def _run_compare(args):
-    from rag_eval.baseline import compare, format_report, load_baseline, read_experiment
+    from rag_eval.baseline import (
+        EvalValidationError,
+        compare,
+        format_report,
+        load_baseline,
+        read_experiment,
+    )
 
     experiment = _resolve_experiment(args.name)
-    current = read_experiment(experiment)
-    baseline = load_baseline()
-    diffs = compare(current, baseline, threshold=args.threshold)
+    try:
+        current = read_experiment(experiment)
+        baseline = load_baseline()
+        diffs = compare(current, baseline, threshold=args.threshold)
+    except EvalValidationError as exc:
+        print(f"评测结果无效（成绩单: {experiment}），门禁无法判定：")
+        for problem in exc.problems:
+            print(f"- {problem}")
+        raise SystemExit(1)
 
     print(f"对比成绩单: {experiment}  基线: {baseline.get('experiment', 'unknown')}")
     print(format_report(diffs, args.threshold))

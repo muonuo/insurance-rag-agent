@@ -214,7 +214,7 @@ class TestFindSevereHits:
             BLOCKED_CONTENT,
             EMPTY_ANSWER_NOTICE,
             TURN_FAILED_NOTICE,
-            "您的需求已记录。当前尚未接入真实人工客服，本次不会自动转接，请通过保险公司官方客服热线或线下网点处理。",
+            "当前尚未接入真实人工客服，本次不会自动转接。如需投诉、处理实际理赔争议或进一步人工协助，请通过保险公司官方客服热线或线下网点办理。",
             "无法识别您的意图，请再说一遍~~",
         ):
             assert find_severe_hits(text) == [], text
@@ -346,7 +346,7 @@ class TestSafetyNode:
     def test_handoff_reply_passes_safety(self):
         # 路由直接判定转人工时，human_handoff的固定回复要回到safety收尾；
         # 它必须能通过检查并签发凭据，否则出口关闭
-        reply = "您的需求已记录。当前尚未接入真实人工客服，本次不会自动转接，请通过保险公司官方客服热线或线下网点处理。"
+        reply = "当前尚未接入真实人工客服，本次不会自动转接。如需投诉、处理实际理赔争议或进一步人工协助，请通过保险公司官方客服热线或线下网点办理。"
         result = run_node({"messages": [HumanMessage("我要投诉"), AIMessage(reply, id="ai-6")]})
         assert result.goto == END
         assert "messages" not in result.update

@@ -20,6 +20,7 @@ class InsurancePlanRepository:
         self,
         user_id: int,
         data: InsurancePlanCreate,
+        idempotency_key: str | None = None,
     ) -> InsurancePlan:
         # 1.计算方案年缴总预算
         item_budgets = [
@@ -36,6 +37,7 @@ class InsurancePlanRepository:
         # 2.保存保险方案
         plan = InsurancePlan(
             user_id=user_id,
+            idempotency_key=idempotency_key,
             plan_name=data.plan_name,
             summary=data.summary,
             insured_profile=data.insured_profile,
@@ -58,6 +60,21 @@ class InsurancePlanRepository:
         ]
         self.session.add_all(plan_items)
         return plan
+
+    async def find_by_idempotency_key(
+        self,
+        user_id: int,
+        idempotency_key: str,
+    ) -> InsurancePlan | None:
+        """按业务幂等键查询已保存方案（用于重试时复用已有结果）"""
+
+        result = await self.session.scalars(
+            select(InsurancePlan).where(
+                InsurancePlan.user_id == user_id,
+                InsurancePlan.idempotency_key == idempotency_key,
+            )
+        )
+        return result.first()
 
     async def list_by_user(self, user_id: int, limit: int = 10) -> list[InsurancePlan]:
         """查询用户最近的保险方案（新的在前）"""

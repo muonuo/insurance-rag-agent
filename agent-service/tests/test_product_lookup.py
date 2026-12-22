@@ -5,6 +5,7 @@ import json
 from types import SimpleNamespace
 
 import app.agents.tools.clause as clause_module
+from app.agents.schemas import InsuranceAgentContext
 from app.agents.tools.clause import retrieve_insurance_clause
 from app.modules.product.repository import ProductRepository
 from app.rag.capture import capture_contexts
@@ -67,14 +68,30 @@ class TestFindByName:
 
 
 def _invoke(payload: dict):
-    return asyncio.run(retrieve_insurance_clause.ainvoke(payload))
+    from langchain.tools import ToolRuntime
+
+    runtime = ToolRuntime(
+        state={"messages": []},
+        context=InsuranceAgentContext(user_id=1),
+        config={},
+        stream_writer=lambda _: None,
+        tool_call_id="call-test",
+        store=None,
+    )
+    return asyncio.run(
+        retrieve_insurance_clause.coroutine(**payload, runtime=runtime)
+    )
 
 
 class TestRetrieveTool:
     def setup_method(self):
         self.searched: list[tuple] = []
-        # 工具写事件流需要langgraph运行时，测试里替换成空操作
+        # 工具写事件流需要langgraph运行时，测试里替换成空操作；用例结束还原，避免污染其他测试
+        self._original_stream_writer = clause_module.get_stream_writer
         clause_module.get_stream_writer = lambda: (lambda data: None)
+
+    def teardown_method(self):
+        clause_module.get_stream_writer = self._original_stream_writer
 
     def _patch(self, monkeypatch, *, resolved=3, sources=None):
         async def fake_resolve(name):

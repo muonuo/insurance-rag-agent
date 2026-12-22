@@ -9,7 +9,11 @@ from langgraph.types import interrupt
 from app.agents.schemas import InsuranceAgentContext
 from app.infra.database import AsyncSessionFactory
 from app.modules.insurance_plan.schemas import InsurancePlanCreate
-from app.modules.insurance_plan.service import InsurancePlanService
+from app.modules.insurance_plan.service import (
+    InsurancePlanService,
+    PlanSaveResult,
+    build_save_idempotency_key,
+)
 
 
 async def _fetch_plans(user_id: int) -> list[dict]:
@@ -18,6 +22,22 @@ async def _fetch_plans(user_id: int) -> list[dict]:
     async with AsyncSessionFactory() as session:
         service = InsurancePlanService(session)
         return await service.list_plans(user_id)
+
+
+async def _save_plan(
+    user_id: int,
+    data: InsurancePlanCreate,
+    idempotency_key: str,
+) -> PlanSaveResult:
+    """保存方案（独立函数便于测试替换）"""
+
+    async with AsyncSessionFactory() as session:
+        service = InsurancePlanService(session)
+        return await service.save_plan(
+            user_id=user_id,
+            data=data,
+            idempotency_key=idempotency_key,
+        )
 
 
 @tool
@@ -60,14 +80,24 @@ async def save_insurance_plan(
     if decision.get("action") != "approve":
         return {"message": f"用户取消保存保险方案，原因：{decision.get('reject_reason')}"}
 
-    async with AsyncSessionFactory() as session:
-        service = InsurancePlanService(session)
-        plan_id = await service.create_plan(
-            user_id=runtime.context.user_id,
-            data=plan,
-        )
-
+    # 稳定业务幂等键：同一次确认（thread_id + tool_call_id + 方案内容）重试时不变
+    idempotency_key = build_save_idempotency_key(
+        user_id=runtime.context.user_id,
+        thread_id=getattr(runtime.context, "thread_id", None),
+        tool_call_id=getattr(runtime, "tool_call_id", None),
+        plan=plan,
+    )
+    result = await _save_plan(
+        user_id=runtime.context.user_id,
+        data=plan,
+        idempotency_key=idempotency_key,
+    )
+    if not result.created:
+        return {
+            "plan_id": str(result.plan_id),
+            "message": "保险方案已保存，无需重复保存",
+        }
     return {
-        "plan_id": str(plan_id),
+        "plan_id": str(result.plan_id),
         "message": "保险方案保存成功",
     }

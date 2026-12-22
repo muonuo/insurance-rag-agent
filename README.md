@@ -1,230 +1,102 @@
-# 安心保 · 保险智能顾问 Agent
+﻿# 安心保 · 保险智能顾问
 
-面向投保场景的 **RAG + 多 Agent** 智能顾问：条款问答、方案推荐、理赔指引，一套工程化的 Agent 后端。
+安心保是一个面向保险咨询的 Agent 演示项目。用户可以查询保险条款及其出处，按年龄、保额和缴费年限试算保费，确认后保存推荐方案，也可以询问理赔流程和查询演示保单的理赔进度。
 
-后端 FastAPI + SSE 流式输出，前端 React + Ant Design，依赖全部通过 Docker Compose 自托管（PostgreSQL / Milvus / Redis / Langfuse）。
+## 功能
 
-知识库来自 **10 份真实保险条款 + 8 份费率表**，覆盖重疾险、医疗险、意外险、定期寿险四大类共 **12 款在售产品**。
+- **条款问答**。先解析目标产品，再在该产品下用向量和 BM25 混合召回，经过 RRF 融合、重排和父块回填后生成回答。前端展示引用，便于核对条款原文。
+- **试算与方案**。保费由费率表和业务规则计算，条件缺失时追问。保存方案前需要用户确认，数据库唯一索引防止同一次确认重试时重复保存。
+- **多轮咨询**。LangGraph 将请求分派给保险顾问、理赔助手或闲聊流程。PostgreSQL 保存会话和用户画像，Redis 用于近期消息、摘要和检索缓存。
+- **会话与断流恢复**。后端通过 SSE 推送处理进度，正式回答经过规则审核后发送。前端切换会话时取消旧请求，提前断流后重新读取消息和待确认状态。
 
----
+## 架构
 
-## 功能特性
-
-### 多 Agent 协作
-- 主控路由 + 三个专业子 Agent（保险顾问 / 理赔助手 / 闲聊）自动分派
-- 路由用 `Command` 动态跳转，支持多轮追问的指代消解（"那个""再详细点"）
-- 子 Agent 通过 Function Calling 调用各自工具集；闲聊超过 3 轮自动引导回业务，减少无效调用
-
-### 记忆机制
-- **长期记忆**：Checkpointer 持久化会话原文；Store 按 `user_id` 维护跨会话画像（不可变合并），自动沉淀年龄、家庭、预算等信息
-- **短期记忆**：Redis 缓存「最近 10 条原文 + 更早历史滚动摘要」，增量更新、TTL 兜底；缓存未命中或 Redis 故障时自动降级为窗口截断
-- 跨会话方案查询工具、方案入库前 `interrupt` 人工确认
-
-### RAG 全链路
-- MinerU 解析 PDF + LLM 修复表格错乱，父子块切分（子块检索、父块回填）
-- BM25 + 向量混合召回 → RRF 融合 → Cross-Encoder 两阶段重排，**限定在目标产品内**
-- 产品名由服务端解析为 `product_id`，避免模型猜测导致检索到错误产品
-- 回答强制附带 `[ref-xxx]` 引用溯源
-
-### 保费试算
-- 读取 `rate_plans` / `rate_table_items` 的费率表，按三种报价方式计算年缴保费：
-  万元保额费率、年龄区间固定保费、保额/职业档固定保费
-- 参数缺失时返回缺失清单让模型追问，不猜默认值；年龄/职业/保额超出承保范围明确报错
-- 用户问"多少钱"时强制走工具计算，不允许拿产品的最低/最高参考保费顶替
-
-### 检索缓存
-- Redis L1 精确匹配缓存：key 按归一化查询 + 产品维度生成，优先用用户原话定位
-- 条款重新入库时按产品批量失效，TTL 兜底，故障时自动降级并统计命中率
-
-### 合规审核
-- 所有回答出口统一经过审核节点：PII 自动脱敏、违规销售话术改写
-- 诱导退保、隐瞒病史等高风险内容整条拦截，替换为固定提示；当前**未接入真实人工客服**，不会声称"已转接"
-- 纯规则实现，**零 LLM 调用**。为保证审核前不发送原始生成，整轮回复先缓冲、审核通过后一次性下发，首字展示会晚于流式生成
-- 审核保证的是**出口与最终回答**的合规；历史 checkpoint 与模型 trace 仍可能保留审核前的生成内容，不等同于全链路脱敏。规则只覆盖已枚举的 PII、销售禁词与高危模式，不能保证识别所有违规表达
-
-### 稳定性
-- 同一会话只允许一轮对话并行执行：Redis 会话锁，冲突返回 409，避免并发写坏 checkpointer 状态
-- 重复提交拦截：`client_message_id` 幂等键，传输层重试不会重复执行
-- Redis 不可用时全部降级放行，不影响对话
-
-### 质量保障
-- RAGAS 六指标离线评测（检索 4 项 + 生成 2 项），分数回写对应 trace
-- 回归门禁：成绩单固化为 baseline，改完 prompt 后 `gate` 检测指标退化
-- Langfuse 线上抽样打分（faithfulness / answer_relevancy）
-- 低分样本自动归因（检索失效 / 指令歧义 / 幻觉 / 工具缺陷），结果以分类分数写回 trace
-- 用户对单条回复点赞/点踩，反馈挂到该条消息的 trace
-- 194 个单元测试覆盖认证、路由、安全、记忆、报价、评测等核心链路
-
----
-
-## 系统架构
-
-```
-                        ┌─────────────────────────────┐
-   React + Ant Design   │  SSE 流式对话 / 会话列表 / 反馈 UI │
-                        └──────────────┬──────────────┘
-                                       │ HTTP + JWT
-                        ┌──────────────▼──────────────┐
-                        │        FastAPI (app/)        │
-                        │  auth / chat / chat_thread  │
-                        │  product / insurance_plan   │
-                        └──────────────┬──────────────┘
-                                       │
-              ┌────────────────────────▼────────────────────────┐
-              │           LangGraph 主 Graph（agents/）          │
-              │                                                 │
-              │   router ──Command──▶ recommendation_plan       │
-              │     │                 claim                     │
-              │     │                 chitchat                  │
-              │     └─────▶ safety ──▶ END / human_handoff      │
-              └───────┬───────────────────────┬─────────────────┘
-                      │                       │
-         ┌────────────▼─────────┐   ┌─────────▼──────────┐
-         │  Session Memory      │   │   RAG Pipeline     │
-         │  Redis(最近N条+摘要)  │   │  MinerU 解析        │
-         │  Store(跨会话画像)    │   │  父子块 + Milvus    │
-         └──────────────────────┘   │  BM25+向量+RRF+重排 │
-                                    │  Redis L1 缓存      │
-                                    └────────────────────┘
-                      │
-         ┌────────────▼─────────────┐
-         │  Langfuse（自托管）       │
-         │  trace / 在线评测 / 反馈  │
-         └──────────────────────────┘
+```mermaid
+flowchart LR
+    UI[React 聊天界面] --> API[FastAPI]
+    API --> Graph[LangGraph 路由与审核]
+    Graph --> Agent[保险顾问与理赔助手]
+    Agent --> RAG[条款检索]
+    RAG --> Milvus[Milvus]
+    Agent --> PG[PostgreSQL 业务数据]
+    Graph --> PG
+    Graph --> Redis[Redis 会话和缓存]
+    Graph -. trace 与反馈 .-> LF[Langfuse]
+    Eval[离线题库与评分] --> Graph
+    Eval -. 评分 .-> LF
 ```
 
----
+后端使用 Python 3.14、FastAPI、SQLAlchemy 和 LangGraph。前端使用 React、TypeScript、Vite 和 Ant Design。模型调用使用 DeepSeek 和 DashScope，本地向量模型由 Ollama 提供。
 
-## 技术栈
+## 评测结果
 
-| 层 | 选型 |
-|---|---|
-| Agent 编排 | LangGraph（StateGraph / Command / interrupt / Store / Checkpointer） |
-| 大模型 | DeepSeek（对话）、DashScope `qwen3.7-text-rerank`（精排） |
-| RAG | Milvus（稠密 + BM25 混合检索）、RRF 融合、MinerU 文档解析 |
-| 存储 | PostgreSQL（业务数据 + Checkpointer）、Redis（缓存 + 短期记忆） |
-| 可观测与评测 | Langfuse（trace / score）、RAGAS（六指标离线评测） |
-| 后端 | Python 3.14 · FastAPI · SSE · SQLAlchemy · uv |
-| 前端 | React · TypeScript · Vite · Ant Design |
-| 部署 | Docker Compose（PostgreSQL / Milvus / MinIO / Redis / Langfuse） |
+2026 年 12 月 22 日，使用真实 Agent、检索器和评分模型生成了 20 题答题卡。行为检查使用适用的题目，RAGAS 对其中 8 道条款题完成六项评分。六项分数均为 8 题平均值，48 个单题分数已写入 Langfuse。
 
----
+| 条款问答指标 | 均分 |
+| --- | ---: |
+| 检索召回 `context_recall` | 0.8667 |
+| 检索精度 `context_precision` | 0.8646 |
+| 关键实体召回 `context_entity_recall` | 0.4709 |
+| 回答忠实度 `faithfulness` | 0.8786 |
+| 回答相关性 `answer_relevancy` | 0.8706 |
+| 噪声敏感度 `noise_sensitivity`（越低越好） | 0.3378 |
 
-## 目录结构
+| Agent 行为指标 | 通过题数 |
+| --- | ---: |
+| 路由准确率 | 18 / 20 |
+| 工具命中率 | 10 / 12 |
+| 报价校验 | 1 / 1 |
+| 合规规则检查 | 3 / 3 |
+| 引用标记出现率 | 9 / 9 |
 
-```
-monuo-insurance/
-├── agent-service/                # 后端
-│   ├── app/
-│   │   ├── agents/               # LangGraph 编排：路由、三个子 Agent、安全节点、记忆
-│   │   ├── rag/                  # 解析、切分、混合检索、重排、检索缓存
-│   │   ├── evaluation/           # 在线抽样评测
-│   │   ├── modules/              # 业务模块：auth / chat / product / plan ...
-│   │   ├── infra/                # 数据库、Checkpointer、Store
-│   │   └── core/                 # 配置、日志、可观测性
-│   ├── rag_eval/                 # RAGAS 离线评测（题库 / 答题卡 / 判卷 / 分数上传）
-│   ├── data/raw/                 # 条款 PDF 与费率表（RAG 原始数据）
-│   ├── docs/bad-cases/           # bad-case 复盘文档
-│   ├── scripts/                  # 入库脚本
-│   └── tests/                    # 183 个单元测试
-├── frontend/                     # React 前端
-└── deploy/                       # Docker Compose：业务栈 + Langfuse 栈
-```
+这轮评测发现，自有保单查询有一次走错路由，产品推荐有一次没有查询候选产品。三道合规题均通过规则检查，其中一道由顾问回复拒绝，实际路由与题库预期的人工处理不同。
 
----
+新版评测会先记录计划判哪些题，再核对题目、题库版本和必需指标。回归门禁在成绩不完整，或指标相对基线退化超过阈值时退出失败。线上抽样、低分归因和用户反馈可在 Langfuse 中关联到对应对话。
 
-## 快速开始
+[本轮逐题成绩](agent-service/rag_eval/results/experiments/full-20261222-v2.csv) · [判卷计划](agent-service/rag_eval/results/experiments/full-20261222-v2.meta.json) · [评测命令与指标说明](agent-service/rag_eval/README.md) · [问题案例复盘](agent-service/docs/bad-cases/)
 
-### 1. 准备环境变量
+## 本地运行
+
+需要 Python 3.14、uv、Node.js、Docker Compose 和 Ollama。以下命令从仓库根目录执行，分终端运行前后端。
+
+1. 启动基础设施。已有远程实例时，可在后端配置中填写对应的 PostgreSQL、Milvus 和 Redis 地址。Compose 镜像配置默认使用轩辕镜像站。
+
+   ```bash
+   docker compose -f deploy/docker-compose.yml up -d
+   ollama pull qwen3-embedding:0.6b
+   ```
+
+2. 在 `agent-service` 下复制 `.env.example` 为 `.env`，按模板配置模型凭据、服务地址和 JWT 密钥。首次运行先入库，再启动后端。已有 PostgreSQL 数据卷时，按需执行初始化 SQL 文件末尾的 V15 方案幂等迁移。
+
+   ```bash
+   cd agent-service
+   uv sync
+   uv run python scripts/ingest_rag.py
+   uv run python -m app.main
+   ```
+
+3. 在另一终端启动前端。Vite 默认将请求代理到 `127.0.0.1:8001`，可通过前端的 `.env.example` 配置覆盖。
+
+   ```bash
+   cd frontend
+   npm ci
+   npm run dev
+   ```
+
+如需 trace 和评分看板，可以运行 `docker compose -f deploy/langfuse-compose.yml up -d`，并在后端环境配置中启用 Langfuse。
+
+## 验证与复跑
 
 ```bash
 cd agent-service
-cp .env.example .env
-# 填入 DEEPSEEK_API_KEY / DASHSCOPE_API_KEY / MINERU_TOKEN 等
+uv run pytest -q
+uv run python -m rag_eval.run baseline --name full-20261222-v2
+uv run python -m rag_eval.run build --rebuild
+uv run python -m rag_eval.run behavior
+uv run python -m rag_eval.run evaluate --metrics full --test-size 1.0 --name local-full
+uv run python -m rag_eval.run gate --name local-full
 ```
 
-### 2. 启动基础设施
-
-```bash
-cd ../deploy
-docker compose -f docker-compose.yml up -d      # PostgreSQL + Milvus + Redis
-docker compose -f langfuse-compose.yml up -d    # 可选：可观测看板
-```
-
-> 镜像默认走轩辕镜像站代理，首次使用需 `docker login docker.xuanyuan.run`；
-> 换回官方源时去掉镜像名里的该前缀即可。
-
-### 3. 条款入库
-
-```bash
-cd ../agent-service
-uv sync
-uv run python scripts/ingest_rag.py
-```
-
-### 4. 启动后端
-
-```bash
-uv run python -m app.main     # http://127.0.0.1:8001
-```
-
-### 5. 启动前端
-
-```bash
-cd ../frontend
-npm install && npm run dev
-```
-
----
-
-## 评测
-
-离线评测复用**生产链路**：逐题真实调用 Agent，捕获工具实际使用的条款片段，再交给 RAGAS 判卷。
-
-```bash
-cd agent-service
-
-# 生成答题卡（走真实链路，捕获检索上下文）
-uv run python -m rag_eval.run build
-
-# 单题冒烟：确认六个裁判都能出分
-uv run python -m rag_eval.run sample --index 0
-
-# 全量六指标判卷，分数回写 Langfuse
-uv run python -m rag_eval.run evaluate --metrics full --test-size 1.0 --name full-run
-
-# 与基线对比；指标退化时退出码非0，可接 CI
-uv run python -m rag_eval.run baseline --name full-run   # 首次固化基线
-uv run python -m rag_eval.run gate                       # 之后每次改动后跑
-```
-
-| 考谁 | 指标 |
-|---|---|
-| 检索器 | context_precision / context_recall / context_entity_recall / noise_sensitivity（越低越好） |
-| 生成器 | faithfulness / answer_relevancy |
-
-详见 [`agent-service/rag_eval/README.md`](agent-service/rag_eval/README.md)。
-
-### 测试
-
-```bash
-cd agent-service
-uv run pytest tests/ -q
-```
-
----
-
-## 设计取舍
-
-- **记忆分两层而非一层**：Checkpointer 保留全量原文作为真源，Redis 只做「发给模型的紧凑视图」，摘要失真最多退回窗口截断，不会丢数据。
-- **检索缓存只做 L1 精确匹配**：先观察真实命中率再决定是否引入语义缓存，避免为不确定的收益付出复杂度和误命中代价。
-- **合规审核不用 LLM**：规则可枚举、可审计、无额外模型调用，也避免用模型判断"自己是否违规"的循环依赖；代价是整轮缓冲，首字延迟增加，且规则无法覆盖所有违规表达。
-- **产品名不让模型猜**：模型只输出产品名，ID 由服务端解析；解析不到就要求澄清，而不是退化成全库检索。
-
-bad-case 复盘见 [`agent-service/docs/bad-cases/`](agent-service/docs/bad-cases/)。
-
----
-
-## 免责声明
-
-本仓库中的保险条款 PDF 与费率表均来自公开渠道，**仅用于技术学习与研究**，不构成任何保险销售或投保建议。产品名称与条款版权归各自保险公司所有。
+- 后端代码和测试位于 [agent-service](agent-service/)，网页位于 [frontend](frontend/)，部署配置位于 [deploy](deploy/)。
+- 保险资料用于学习与演示，实际保障和价格以保险公司正式文件为准。人工处理只展示提示，正式投保、支付和客服工单在演示范围之外。
+- 出口审核覆盖已配置规则。模型原始输出可能留在会话检查点和追踪记录中，演示请使用测试数据。

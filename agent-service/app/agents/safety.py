@@ -26,6 +26,7 @@ from langgraph.runtime import Runtime
 from langgraph.types import Command
 
 from app.core.logging import get_logger
+from .progress import emit_progress
 from .schemas import InsuranceAgentContext, InsuranceAgentState, SafetyAudit
 
 logger = get_logger(__name__)
@@ -256,6 +257,8 @@ async def safety_node(
     再追加一条"已转人工"的固定话术既与事实不符，也会和替换提示重复。
     """
 
+    # 进入审核节点说明本轮生成已结束、正在做最终检查
+    emit_progress("review")
     last = find_last_ai_message(state["messages"])
     if last is None:
         # 本轮没有可展示的正文（如空生成）：不签发凭据，服务层按关闭出口处理

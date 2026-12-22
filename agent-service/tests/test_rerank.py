@@ -7,8 +7,7 @@ from langchain_core.documents import Document
 
 from app.rag.retriever import rerank_documents
 
-# 注意：不能用 `import app.rag.retriever as m`——app/rag/__init__.py 里的
-# `retriever = ParentChunkRetriever(...)` 会遮蔽同名子模块属性，拿到的是实例
+# 注意：app.rag.retriever 是子模块；导入时不会初始化 Milvus
 retriever_module = sys.modules["app.rag.retriever"]
 
 

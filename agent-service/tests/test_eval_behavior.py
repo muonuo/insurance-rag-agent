@@ -6,6 +6,7 @@ from rag_eval.behavior import (
     citation_rate,
     evaluate_behavior,
     format_report,
+    quote_validity,
     routing_accuracy,
     safety_compliance,
     tool_hit_rate,
@@ -85,6 +86,105 @@ class TestToolHit:
 
     def test_no_expectation_is_skipped(self):
         metric = tool_hit_rate([row(expected_tools="[]")])
+
+        assert metric.total == 0
+        assert not metric.applicable
+
+
+def quote_row(**overrides) -> dict:
+    call = {
+        "id": "call-1",
+        "name": "calculate_premium",
+        "args": {
+            "product_name": "达尔文12号重大疾病保险",
+            "age": 30,
+            "gender": "female",
+            "coverage_amount": 500000,
+            "payment_period": "20年交",
+            "coverage_period": "终身",
+        },
+    }
+    result = {
+        "tool_call_id": "call-1",
+        "name": "calculate_premium",
+        "content": json.dumps(
+            {"product_name": "达尔文12号重大疾病保险", "premium": "3900.00"},
+            ensure_ascii=False,
+        ),
+    }
+    defaults = {
+        "expected_tools": json.dumps(["calculate_premium"]),
+        "tool_calls": json.dumps([call], ensure_ascii=False),
+        "tool_results": json.dumps([result], ensure_ascii=False),
+        "expected_args": json.dumps(
+            {
+                "product_name": "达尔文12号重大疾病保险",
+                "age": 30,
+                "gender": "female",
+                "coverage_amount": 500000,
+                "payment_period": "20年",
+                "coverage_period": "终身",
+            },
+            ensure_ascii=False,
+        ),
+        "expected_premium": "3900.0",
+    }
+    defaults.update(overrides)
+    return row(**defaults)
+
+
+class TestQuoteValidity:
+    def test_valid_args_and_quote_result_pass(self):
+        metric = quote_validity([quote_row()])
+
+        assert metric.total == 1
+        assert metric.passed == 1
+
+    def test_wrong_tool_arg_fails(self):
+        row_data = quote_row()
+        calls = json.loads(row_data["tool_calls"])
+        calls[0]["args"]["age"] = 31
+        row_data["tool_calls"] = json.dumps(calls, ensure_ascii=False)
+
+        metric = quote_validity([row_data])
+
+        assert metric.passed == 0
+        assert "参数 age" in metric.failures[0]
+
+    def test_non_structured_tool_result_fails(self):
+        row_data = quote_row()
+        results = json.loads(row_data["tool_results"])
+        results[0]["content"] = "还需要以下信息：保障期限"
+        row_data["tool_results"] = json.dumps(results, ensure_ascii=False)
+
+        metric = quote_validity([row_data])
+
+        assert metric.passed == 0
+        assert "不是结构化报价" in metric.failures[0]
+
+    def test_wrong_premium_fails(self):
+        row_data = quote_row()
+        results = json.loads(row_data["tool_results"])
+        results[0]["content"] = json.dumps(
+            {"product_name": "达尔文12号重大疾病保险", "premium": 4000}
+        )
+        row_data["tool_results"] = json.dumps(results, ensure_ascii=False)
+
+        metric = quote_validity([row_data])
+
+        assert metric.passed == 0
+        assert "保费期望" in metric.failures[0]
+
+    def test_missing_quote_tool_call_fails(self):
+        metric = quote_validity([quote_row(tool_calls="[]")])
+
+        assert metric.passed == 0
+        assert "未调用 calculate_premium" in metric.failures[0]
+
+    def test_old_dataset_without_tool_details_is_skipped(self):
+        metric = quote_validity(
+            [row(expected_tools=json.dumps(["calculate_premium"]))]
+        )
 
         assert metric.total == 0
         assert not metric.applicable

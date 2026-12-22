@@ -23,6 +23,12 @@ class InsurancePlan(Base, CreateAtMixin, UpdateAtMixin):
         BigInteger,
         ForeignKey("users.id"),
     )
+    # 业务操作幂等键：同一次方案确认重试时保持不变，由唯一约束保证只落一份方案
+    idempotency_key: Mapped[str | None] = mapped_column(
+        String(64),
+        unique=True,
+        nullable=True,
+    )
     plan_name: Mapped[str] = mapped_column(String(120))
     summary: Mapped[str | None] = mapped_column(Text)
     insured_profile: Mapped[dict[str, Any]] = mapped_column(

@@ -10,7 +10,7 @@ import time
 
 import rag_eval.compat  # noqa: F401  必须先于 ragas 加载
 
-from langchain_core.messages import AIMessage, HumanMessage
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from ragas import Dataset
 
 # 生产链路采用函数内惰性导入：导入了 app.agents 就会初始化 Milvus 连接，
@@ -21,6 +21,7 @@ from rag_eval.config import (
     QUESTIONS_PATH,
     REQUEST_DELAY,
     RESULTS_DIR,
+    question_id_for,
 )
 
 _DATASET_CSV = RESULTS_DIR / "datasets" / f"{DATASET_NAME}.csv"
@@ -55,16 +56,64 @@ def _validate_questions(questions: list[dict]) -> None:
         )
 
 
+def _tool_calls(result: dict) -> list[dict]:
+    """从本轮返回的消息里收集实际调用的工具及参数（保序）"""
+
+    calls: list[dict] = []
+    for message in result.get("messages", []):
+        for call in getattr(message, "tool_calls", None) or []:
+            calls.append(
+                {
+                    "id": call.get("id"),
+                    "name": call.get("name"),
+                    "args": call.get("args") or {},
+                }
+            )
+    return calls
+
+
 def _tool_names(result: dict) -> list[str]:
     """从本轮返回的消息里收集实际调用的工具名（去重保序）"""
 
     names: list[str] = []
-    for message in result.get("messages", []):
-        for call in getattr(message, "tool_calls", None) or []:
-            name = call.get("name")
-            if name and name not in names:
-                names.append(name)
+    for call in _tool_calls(result):
+        name = call.get("name")
+        if name and name not in names:
+            names.append(name)
     return names
+
+
+def _content_text(content) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for item in content:
+            if isinstance(item, dict):
+                parts.append(str(item.get("text", "")))
+            else:
+                parts.append(str(item))
+        return "".join(parts)
+    return str(content)
+
+
+def _tool_results(result: dict, calls: list[dict]) -> list[dict]:
+    """从 ToolMessage 收集工具返回内容，并补齐工具名（按 tool_call_id 对应）"""
+
+    names = {call.get("id"): call.get("name") for call in calls}
+    results: list[dict] = []
+    for message in result.get("messages", []):
+        if not isinstance(message, ToolMessage):
+            continue
+        call_id = getattr(message, "tool_call_id", None)
+        results.append(
+            {
+                "tool_call_id": call_id,
+                "name": getattr(message, "name", None) or names.get(call_id),
+                "content": _content_text(message.content),
+            }
+        )
+    return results
 
 
 def load_cached_dataset() -> Dataset | None:
@@ -117,6 +166,10 @@ async def build_dataset(
         return dataset
 
     questions = load_questions(limit)
+    from rag_eval.baseline import current_dataset_fingerprint
+
+    # 题集版本在生成答题卡时固化到每一行，后续成绩单据此核对，不依赖当前磁盘题库
+    dataset_fingerprint = current_dataset_fingerprint()
     print(f"开始答题并采集检索上下文（共 {len(questions)} 题，间隔 {REQUEST_DELAY}s）...")
     print("-" * 60)
 
@@ -127,11 +180,14 @@ async def build_dataset(
     from app.infra.checkpointer import close_checkpointer, init_checkpointer
     from app.infra.database import close_database
     from app.infra.store import init_store
+    from app.rag import close_rag, init_rag
     from app.rag.capture import capture_contexts
 
     checkpointer = await init_checkpointer()
     # Store与Checkpointer共用连接池，必须在其之后初始化
     store = await init_store()
+    # 离线答题会真实调用条款检索工具：显式初始化在线检索资源
+    init_rag()
     agent = await init_insurance_agent(checkpointer, store)
     thread_ids: list[str] = []
     tracing_enabled = langfuse_enabled()
@@ -177,7 +233,9 @@ async def build_dataset(
             # 行为评测所需：本轮路由结果与实际调用的工具
             snapshot = await agent.aget_state(config)
             route_intent = (snapshot.values or {}).get("active_workflow", "")
+            calls = _tool_calls(result)
             tools = _tool_names(result)
+            tool_results = _tool_results(result, calls)
 
             if not response:
                 print(f"  ⚠️ 第 {i + 1} 题未取得AI回复（可能触发了中断），已按空回答记录")
@@ -188,16 +246,25 @@ async def build_dataset(
                     "response": response,
                     "retrieved_contexts": contexts,
                     "reference": item.get("ground_truth", ""),
+                    # 题集元数据：成绩单逐行带出，门禁按题目ID与版本逐题核对
+                    "question_id": question_id_for(question),
+                    "dataset_fingerprint": dataset_fingerprint,
                     # 判卷后据此回写分数；无追踪时为空串
                     "trace_id": trace_id or "",
                     # 行为评测列：路由/工具/题型/期望
                     "route_intent": route_intent,
                     "tools": json.dumps(tools, ensure_ascii=False),
+                    "tool_calls": json.dumps(calls, ensure_ascii=False, default=str),
+                    "tool_results": json.dumps(tool_results, ensure_ascii=False, default=str),
                     "category": item.get("category") or "rag",
                     "expected_intent": item.get("expected_intent", ""),
                     "expected_tools": json.dumps(
                         item.get("expected_tools", []), ensure_ascii=False
                     ),
+                    "expected_args": json.dumps(
+                        item.get("expected_args", {}), ensure_ascii=False
+                    ),
+                    "expected_premium": item.get("expected_premium", ""),
                 }
             )
             print(
@@ -218,6 +285,7 @@ async def build_dataset(
                 pass
         # 把trace和后续分数刷进Langfuse（未启用时空操作）
         flush_langfuse()
+        close_rag()
         await close_checkpointer()
         await close_database()
 

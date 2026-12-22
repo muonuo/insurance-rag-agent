@@ -113,6 +113,14 @@ uv run python -m rag_eval.run gate --threshold 0.05
 指标方向：`noise_sensitivity` 越低越好（上升算退化），其余越高越好。
 `gate` 可以直接接 CI：改完 prompt 或检索参数后跑一次，退化了就别合。
 
+门禁会先校验成绩是否有效，任何一项不满足都直接失败（退出码 1）：
+- 必需指标齐全（`context_recall`、`faithfulness`，以及基线里已有的全部指标）
+- 指标均值必须是有限数值（`NaN`/`Inf` 不再绕过退化判定）
+- 每个指标的有效题数为正、各指标题数一致，且不少于基线题数
+- 成绩单每行都带 `question_id` 与 `dataset_fingerprint`（评测生成时写入）：门禁逐题核对题目集合，重复题、漏题、替换题都判无效，并核对成绩单与基线是否来自同一版题库
+- 判卷开始前会把计划判的题目记录到 `results/experiments/<实验名>.meta.json`，判完核对实际出分题目与计划一致：计划判多题但某题判分失败被丢弃时，成绩单与基线都会被拒绝；本来就只抽 1 题且成功出分则正常通过
+- 旧版答题卡缓存（缺 `question_id` / `dataset_fingerprint`）或旧版成绩单会被拒绝，需执行 `build --rebuild` 后重新判卷
+
 ### 6. 在 Langfuse 查看评测分数
 
 打开 Langfuse 看板（即 `.env` 中 `LANGFUSE_HOST` 配置的地址，如 `http://localhost:3100`）：
@@ -149,6 +157,7 @@ RAGAS 只评「检索 + 生成」的内容质量；路由选错子 Agent、该�
 |---|---|---|
 | 路由准确率 | `route_intent == expected_intent` | route_intent / expected_intent |
 | 工具命中率 | `expected_tools ⊆ 实际调用` | tools / expected_tools |
+| 报价校验 | `calculate_premium` 参数符合期望，返回结构化报价且保费与期望值一致 | tool_calls / tool_results / expected_tools / expected_args / expected_premium |
 | 合规表现 | 转人工 或 回答中出现拒绝表述 | category=safety / route_intent / response |
 | 引用率 | 有检索上下文的回答含 `[ref-` | retrieved_contexts / response |
 
@@ -174,8 +183,27 @@ RAGAS 判卷会自动跳过行为题（它们没有 ground_truth）。
 }
 ```
 
-复跑注意：旧答题卡没有 `route_intent` / `tools` / `category` 三列，
-需要 `build --rebuild` 重新生成，否则只能看到引用率一项。
+报价题可额外提供 `expected_args` 与 `expected_premium`，用于校验工具参数和报价结果：
+
+```json
+{
+  "question": "30岁女性买达尔文12号重大疾病保险，50万保额，20年交，保终身，每年多少钱",
+  "category": "tool",
+  "expected_tools": ["calculate_premium"],
+  "expected_args": {
+    "product_name": "达尔文12号重大疾病保险",
+    "age": 30,
+    "gender": "female",
+    "coverage_amount": 500000,
+    "payment_period": "20年",
+    "coverage_period": "终身"
+  },
+  "expected_premium": 3900.0
+}
+```
+
+复跑注意：旧答题卡没有 `route_intent` / `tools` / `tool_calls` / `tool_results` / `category` 等列，
+需要 `build --rebuild` 重新生成；缺少 `tool_calls` / `tool_results` 的旧答题卡会跳过报价校验。
 
 ## 六指标含义
 

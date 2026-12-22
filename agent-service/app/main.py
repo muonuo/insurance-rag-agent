@@ -25,7 +25,7 @@ async def lifespan(app: FastAPI):
     from app.infra.database import check_database, close_database
     from app.infra.checkpointer import init_checkpointer, close_checkpointer
     from app.infra.store import init_store
-    from app.rag import close_rag
+    from app.rag import close_rag, init_rag
 
     try:
         # 1.初始化数据库连接池
@@ -34,6 +34,8 @@ async def lifespan(app: FastAPI):
         checkpointer = await init_checkpointer()
         # 3.初始化长期记忆Store（共用Checkpointer连接池，必须在其之后）
         store = await init_store()
+        # 3.5 初始化在线检索资源（Milvus/检索缓存），导入模块时不再隐式连接
+        init_rag()
         # 4.初始化Agent,并将其保存在FastAPI的全局State中，一切进入FastAPI的请求都共享这个State
         app.state.agent = await init_insurance_agent(checkpointer, store)
         # 5.预热Langfuse追踪并打印在线评测配置（未启用时为空操作）

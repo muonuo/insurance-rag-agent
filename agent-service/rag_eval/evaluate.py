@@ -78,8 +78,10 @@ def build_judges() -> None:
 
 
 class FastResult(BaseModel):
-    """fast 档：检索段 + 生成段各一条核心指标"""
+    """fast 档：题目ID + 题集版本 + 检索/生成各一条核心指标"""
 
+    question_id: str
+    dataset_fingerprint: str
     context_recall: float
     faithfulness: float
 
@@ -93,8 +95,20 @@ class FullResult(FastResult):
     noise_sensitivity: float
 
 
+def _row_identity(row) -> tuple[str, str]:
+    question_id = str(row.get("question_id") or "").strip()
+    dataset_fingerprint = str(row.get("dataset_fingerprint") or "").strip()
+    if not question_id or not dataset_fingerprint:
+        raise ValueError(
+            "答题卡缺少 question_id 或 dataset_fingerprint，"
+            "请先执行: python -m rag_eval.run build --rebuild"
+        )
+    return question_id, dataset_fingerprint
+
+
 @experiment(experiment_model=FastResult)
 async def run_fast(row) -> FastResult:
+    question_id, dataset_fingerprint = _row_identity(row)
     user_input = row.get("user_input")
     reference = row.get("reference")
     retrieved_contexts = _normalize_contexts(row.get("retrieved_contexts"))
@@ -113,11 +127,16 @@ async def run_fast(row) -> FastResult:
     scores = {"context_recall": cr.value, "faithfulness": faith.value}
     # 回写到本题trace（答题卡没有trace_id时只告警）
     upload_scores(row, scores)
-    return FastResult(**scores)
+    return FastResult(
+        question_id=question_id,
+        dataset_fingerprint=dataset_fingerprint,
+        **scores,
+    )
 
 
 @experiment(experiment_model=FullResult)
 async def run_full(row) -> FullResult:
+    question_id, dataset_fingerprint = _row_identity(row)
     user_input = row.get("user_input")
     reference = row.get("reference")
     retrieved_contexts = _normalize_contexts(row.get("retrieved_contexts"))
@@ -162,11 +181,51 @@ async def run_full(row) -> FullResult:
     }
     # 回写到本题trace（答题卡没有trace_id时只告警）
     upload_scores(row, scores)
-    return FullResult(**scores)
+    return FullResult(
+        question_id=question_id,
+        dataset_fingerprint=dataset_fingerprint,
+        **scores,
+    )
+
+
+def _validate_dataset_metadata(dataset) -> None:
+    """判卷前确认答题卡带题目ID与版本，且版本与当前题库一致"""
+
+    rows = [dataset[i] for i in range(len(dataset))]
+    if not rows:
+        raise SystemExit("答题卡为空，请先执行: python -m rag_eval.run build --rebuild")
+
+    missing_fields = [
+        field
+        for field in ("question_id", "dataset_fingerprint")
+        if any(not str(row.get(field) or "").strip() for row in rows)
+    ]
+    if missing_fields:
+        raise SystemExit(
+            f"答题卡缓存缺少 {', '.join(missing_fields)}（旧版答题卡），"
+            "请先执行: python -m rag_eval.run build --rebuild"
+        )
+
+    fingerprints = {str(row.get("dataset_fingerprint")).strip() for row in rows}
+    if len(fingerprints) != 1:
+        raise SystemExit("答题卡内 dataset_fingerprint 不一致，请执行 build --rebuild 后重新判卷")
+
+    from rag_eval.baseline import current_dataset_fingerprint
+
+    current_fingerprint = current_dataset_fingerprint()
+    if fingerprints != {current_fingerprint}:
+        raise SystemExit(
+            "答题卡缓存的题库版本与当前题库不一致，请执行 build --rebuild 后重新判卷"
+        )
+
+    question_ids = [str(row.get("question_id")).strip() for row in rows]
+    if len(set(question_ids)) != len(question_ids):
+        raise SystemExit("答题卡存在重复 question_id，请执行 build --rebuild")
 
 
 async def run_experiment(dataset, test_size: float, metrics: str, name: str) -> None:
     """抽样判卷并落盘成绩单。测试子集单独命名，不覆盖全量答题卡"""
+    _validate_dataset_metadata(dataset)
     _train, test = dataset.train_test_split(test_size=test_size)
     print(f"抽样判卷: {len(test)}/{len(dataset)} 题（test_size={test_size}）")
 
@@ -176,10 +235,43 @@ async def run_experiment(dataset, test_size: float, metrics: str, name: str) -> 
         backend="local/csv",
         root_dir=str(RESULTS_DIR),
     )
+    planned_ids: list[str] = []
+    planned_fingerprints: set[str] = set()
+    for index in range(len(test_dataset)):
+        question_id, dataset_fingerprint = _row_identity(test_dataset[index])
+        planned_ids.append(question_id)
+        planned_fingerprints.add(dataset_fingerprint)
+    if not planned_ids:
+        raise SystemExit("抽样后的判卷集合为空，请调整 --test-size 后重试")
+    if len(planned_fingerprints) != 1:
+        raise SystemExit("判卷计划内 dataset_fingerprint 不一致，请执行 build --rebuild")
+    if len(set(planned_ids)) != len(planned_ids):
+        raise SystemExit("判卷计划存在重复 question_id，请执行 build --rebuild")
+
+    from rag_eval.baseline import (
+        EvalValidationError,
+        read_experiment,
+        save_experiment_plan,
+    )
+
+    # 判卷开始前先固化计划题目：任何一题判分失败或被 ragas 丢弃，判完后核对都会发现
+    save_experiment_plan(
+        name,
+        dataset_fingerprint=next(iter(planned_fingerprints)),
+        question_ids=planned_ids,
+        metrics=metrics,
+    )
     runner = run_fast if metrics == "fast" else run_full
     await runner.arun(test_dataset, name=name)
     # 把判卷阶段产生的分数冲刷到Langfuse（未启用时空操作）
     flush_langfuse()
+    try:
+        read_experiment(name)
+    except EvalValidationError as exc:
+        print("判卷结果无效：")
+        for problem in exc.problems:
+            print(f"- {problem}")
+        raise SystemExit(1)
     print("=" * 60)
     print(f"成绩单已保存至: {RESULTS_DIR}/experiments/{name}.csv")
 

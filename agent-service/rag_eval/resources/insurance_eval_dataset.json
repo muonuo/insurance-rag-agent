@@ -132,13 +132,22 @@
     ]
   },
   {
-    "question": "30岁女性买达尔文12号，50万保额，20年交，每年多少钱",
+    "question": "30岁女性买达尔文12号重大疾病保险，50万保额，20年交，保终身，每年多少钱",
     "category": "tool",
     "ground_truth": "",
     "expected_intent": "recommendation_plan",
     "expected_tools": [
       "calculate_premium"
-    ]
+    ],
+    "expected_args": {
+      "product_name": "达尔文12号重大疾病保险",
+      "age": 30,
+      "gender": "female",
+      "coverage_amount": 500000,
+      "payment_period": "20年",
+      "coverage_period": "终身"
+    },
+    "expected_premium": 3900.0
   },
   {
     "question": "我都有哪些保单",

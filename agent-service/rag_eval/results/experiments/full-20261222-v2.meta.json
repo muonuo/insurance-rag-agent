@@ -1,0 +1,17 @@
+{
+  "experiment": "full-20261222-v2",
+  "created_at": "2026-12-22T09:26:23.259463+00:00",
+  "dataset_fingerprint": "867d175f908597f68724e7296ab4c13a8f0b16d0da3cf72eecef2ee67e44b4b9",
+  "metrics": "full",
+  "planned_question_ids": [
+    "q-1c31d7b4efb4d933",
+    "q-2a429a8b2cd4ed11",
+    "q-3bd09a992058f881",
+    "q-62d6e9ce52e65e51",
+    "q-6b9443de24e5b873",
+    "q-b39f3cd45741b72e",
+    "q-e707a87d57eed2ea",
+    "q-ff240d8e990a99f2"
+  ],
+  "planned_question_count": 8
+}

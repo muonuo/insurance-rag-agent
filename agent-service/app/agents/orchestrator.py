@@ -8,6 +8,7 @@ from langgraph.store.base import BaseStore
 from langgraph.types import Command
 
 from .profile import get_profile
+from .progress import emit_progress
 from .schemas import InsuranceAgentContext, InsuranceAgentState, Intent
 from .intent_router import build_route_context, router
 from .chitchat import init_chitchat_agent
@@ -23,6 +24,8 @@ async def route_node(
     runtime: Runtime[InsuranceAgentContext],
     store: BaseStore,
 ) -> Command[Intent | Literal["safety"]]:
+    # 本轮真正进入路由才开始处理；resume 不经过这里，因此不会误报
+    emit_progress("processing")
     # 获取上一轮的路由结果
     previous_workflow = state.get("active_workflow", "")
     # 获取用户本轮的提问问题
@@ -68,8 +71,9 @@ async def route_node(
 
 # 1.5.人工
 def human_handoff_node(state: InsuranceAgentState):
-    # 当前没有接入真实人工客服：固定话术必须如实说明，不能写成"已转人工"
-    return {"messages": [AIMessage("您的需求已记录。当前尚未接入真实人工客服，本次不会自动转接，请通过保险公司官方客服热线或线下网点处理。")]}
+    # 当前没有接入真实人工客服：固定话术必须如实说明，不能写成"已转人工"，
+    # 也不宣称已建工单或已记录需求
+    return {"messages": [AIMessage("当前尚未接入真实人工客服，本次不会自动转接。如需投诉、处理实际理赔争议或进一步人工协助，请通过保险公司官方客服热线或线下网点办理。")]}
 
 # 1.6.fallback
 def fallback_node(state: InsuranceAgentState):

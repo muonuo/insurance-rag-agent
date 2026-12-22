@@ -22,6 +22,7 @@ import type { ComponentRef } from 'react';
 import { attachInfoToLastAssistantMessage, normalizeAdditionalInfo } from './additionalInfo';
 import {
   ApiError,
+  StreamInterruptedError,
   createChatThread,
   deleteChatThread,
   getChatHistory,
@@ -34,8 +35,16 @@ import {
 } from './api';
 import { formatCategoryLabel } from './categoryLabels';
 import { MarkdownMessage } from './MarkdownMessage';
-import type { AdditionalInfo, AdditionalPolicy, AdditionalProduct, AuthSession, ClauseSource, PlanInterrupt } from './types';
+import type { AdditionalInfo, AdditionalPolicy, AdditionalProduct, AuthSession, ClauseSource, PlanInterrupt, ProgressStage } from './types';
 import type { ChatMessage, ChatThread } from './types';
+
+// 固定中文进度提示：只展示后端白名单阶段，不拼接任何模型文案
+const PROGRESS_LABELS: Record<ProgressStage, string> = {
+  processing: '正在处理你的问题…',
+  retrieval: '正在检索保险条款…',
+  calculation: '正在测算保费…',
+  review: '正在检查回答…',
+};
 
 interface AdvisorPageProps {
   session: AuthSession;
@@ -66,6 +75,19 @@ export function AdvisorPage({ session, onBack, onSessionExpired, onApplyProduct 
   const [rejectReason, setRejectReason] = useState('');
   const [selectedSource, setSelectedSource] = useState<SelectedSource | null>(null);
   const [planItemStatuses, setPlanItemStatuses] = useState<Record<string, ProductPlanStatus>>({});
+  // 临时进度状态：只在发送期间展示，不写入messages或历史
+  const [progressStage, setProgressStage] = useState<ProgressStage | null>(null);
+  const activeThreadIdRef = useRef<string | null>(null);
+  // 当前 SSE 流的取消控制与请求序号：切换会话/新建会话时中止旧流并让迟到回调失效
+  const streamAbortRef = useRef<AbortController | null>(null);
+  const requestSeqRef = useRef(0);
+  // 历史加载的取消控制与序号：防止旧会话的历史响应覆盖当前会话
+  const historyAbortRef = useRef<AbortController | null>(null);
+  const historySeqRef = useRef(0);
+  // 历史加载中禁止发送（ref 同步生效，避免 loading 状态尚未重渲染时的竞态）
+  const loadingMessagesRef = useRef(false);
+  // 本地消息版本：加载历史期间若已有新消息写入，迟到的历史响应不再覆盖消息列表
+  const localMessageEpochRef = useRef(0);
   const bottomRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<ComponentRef<typeof Input.TextArea>>(null);
   const wasSendingRef = useRef(false);
@@ -77,40 +99,113 @@ export function AdvisorPage({ session, onBack, onSessionExpired, onApplyProduct 
     }
     wasSendingRef.current = sending;
   }, [sending]);
+
+  // 进度回调发生在异步流里，用 ref 读取当前会话，防止旧流把新会话的进度重新点亮
+  useEffect(() => {
+    activeThreadIdRef.current = activeThreadId;
+  }, [activeThreadId]);
+
+  // 组件卸载时中止所有未完成的流与历史请求，避免卸载后继续 setState
+  useEffect(() => () => {
+    requestSeqRef.current += 1;
+    streamAbortRef.current?.abort();
+    streamAbortRef.current = null;
+    historySeqRef.current += 1;
+    historyAbortRef.current?.abort();
+    historyAbortRef.current = null;
+    loadingMessagesRef.current = false;
+  }, []);
+
+  const cancelActiveStream = useCallback(() => {
+    requestSeqRef.current += 1;
+    const controller = streamAbortRef.current;
+    streamAbortRef.current = null;
+    controller?.abort();
+    setSending(false);
+    setProgressStage(null);
+  }, []);
+
+  const cancelHistoryLoad = useCallback(() => {
+    historySeqRef.current += 1;
+    const controller = historyAbortRef.current;
+    historyAbortRef.current = null;
+    controller?.abort();
+    loadingMessagesRef.current = false;
+    setLoadingMessages(false);
+  }, []);
+
+  const beginStream = useCallback(() => {
+    streamAbortRef.current?.abort();
+    const controller = new AbortController();
+    streamAbortRef.current = controller;
+    const seq = ++requestSeqRef.current;
+    return { seq, controller };
+  }, []);
+
+  // 判断一次流请求是否仍是当前会话的当前请求：旧会话或已被取消的回调一律忽略
+  const isCurrentStream = (stream: { seq: number; controller: AbortController; threadId: string }) =>
+    stream.seq === requestSeqRef.current &&
+    activeThreadIdRef.current === stream.threadId &&
+    !stream.controller.signal.aborted;
+
   const planIdsKey = useMemo(
     () => collectPlanIds(messages, pendingInterrupt).join('|'),
     [messages, pendingInterrupt],
   );
 
   const loadMessages = useCallback(async (threadId: string) => {
+    historySeqRef.current += 1;
+    const seq = historySeqRef.current;
+    historyAbortRef.current?.abort();
+    const controller = new AbortController();
+    historyAbortRef.current = controller;
+    const epoch = localMessageEpochRef.current;
+    const isActiveLoad = () =>
+      seq === historySeqRef.current &&
+      activeThreadIdRef.current === threadId &&
+      !controller.signal.aborted;
+    // 历史响应只在加载期间没有任何新消息写入时才允许替换消息列表
+    const isApplicable = () => isActiveLoad() && localMessageEpochRef.current === epoch;
+    loadingMessagesRef.current = true;
     setLoadingMessages(true);
     setError(null);
     try {
-      const history = await getChatHistory(session, threadId);
+      const history = await getChatHistory(session, threadId, controller.signal);
+      if (!isApplicable()) return;
       setMessages(normalizeHistoryMessages(history.messages));
       setPendingInterrupt(history.interrupt);
     } catch (reason) {
+      if (!isApplicable() || isAbortError(reason)) return;
       if (isUnauthorized(reason)) {
         onSessionExpired();
         return;
       }
       setError(reason instanceof Error ? reason.message : '会话历史加载失败');
     } finally {
-      setLoadingMessages(false);
+      if (historyAbortRef.current === controller) {
+        historyAbortRef.current = null;
+      }
+      if (isActiveLoad()) {
+        loadingMessagesRef.current = false;
+        setLoadingMessages(false);
+      }
     }
   }, [onSessionExpired, session]);
 
   const openThread = useCallback(async (threadId: string) => {
+    if (activeThreadIdRef.current === threadId) return;
+    cancelActiveStream();
     setActiveThreadId(threadId);
+    activeThreadIdRef.current = threadId;
+    setProgressStage(null);
+    setMessages([]);
+    setPendingInterrupt(null);
     await loadMessages(threadId);
-  }, [loadMessages]);
+  }, [cancelActiveStream, loadMessages]);
 
   const createThread = useCallback(async () => {
     const thread = await createChatThread(session);
     setThreads((current) => [thread, ...current]);
-    setActiveThreadId(thread.id);
-    setMessages([]);
-    setPendingInterrupt(null);
     return thread;
   }, [session]);
 
@@ -160,7 +255,14 @@ export function AdvisorPage({ session, onBack, onSessionExpired, onApplyProduct 
   async function startNewThread() {
     setError(null);
     try {
-      await createThread();
+      const thread = await createThread();
+      cancelActiveStream();
+      cancelHistoryLoad();
+      setActiveThreadId(thread.id);
+      activeThreadIdRef.current = thread.id;
+      setProgressStage(null);
+      setMessages([]);
+      setPendingInterrupt(null);
     } catch (reason) {
       if (isUnauthorized(reason)) {
         onSessionExpired();
@@ -199,7 +301,11 @@ export function AdvisorPage({ session, onBack, onSessionExpired, onApplyProduct 
       setThreads(nextThreads);
       if (activeThreadId === threadId) {
         const nextActive = nextThreads[0];
+        cancelActiveStream();
+        cancelHistoryLoad();
         setActiveThreadId(nextActive?.id ?? null);
+        activeThreadIdRef.current = nextActive?.id ?? null;
+        setProgressStage(null);
         setMessages([]);
         setPendingInterrupt(null);
         if (nextActive) await loadMessages(nextActive.id);
@@ -226,12 +332,16 @@ export function AdvisorPage({ session, onBack, onSessionExpired, onApplyProduct 
           if (ignore) return;
           setThreads([thread]);
           setActiveThreadId(thread.id);
+          activeThreadIdRef.current = thread.id;
+          setProgressStage(null);
           setMessages([]);
           setPendingInterrupt(null);
           return;
         }
         setThreads(loaded);
         setActiveThreadId(loaded[0].id);
+        activeThreadIdRef.current = loaded[0].id;
+        setProgressStage(null);
         await loadMessages(loaded[0].id);
       } catch (reason) {
         if (!ignore) {
@@ -283,48 +393,103 @@ export function AdvisorPage({ session, onBack, onSessionExpired, onApplyProduct 
 
   async function sendMessage() {
     const content = input.trim();
-    if (!content || sending) return;
+    if (!content || sending || loadingThreads || loadingMessagesRef.current) return;
     setInput('');
     setSending(true);
     setError(null);
     setPendingInterrupt(null);
+    setProgressStage(null);
+    const startSeq = requestSeqRef.current;
+    let stream: { seq: number; controller: AbortController; threadId: string } | null = null;
     try {
-      const threadId = activeThreadId ?? (await createThread()).id;
+      let threadId = activeThreadId;
+      if (!threadId) {
+        const thread = await createThread();
+        threadId = thread.id;
+        setActiveThreadId(threadId);
+        activeThreadIdRef.current = threadId;
+        setMessages([]);
+        setPendingInterrupt(null);
+      }
+      stream = { ...beginStream(), threadId };
+      const { controller } = stream;
+      const isCurrent = () => isCurrentStream(stream!);
+      localMessageEpochRef.current += 1;
       setMessages((current) => [
         ...current,
         { role: 'user', content },
         { role: 'assistant', content: '' },
       ]);
       await streamChat(session, threadId, { message: content }, {
-        onMessage: appendAssistantChunk,
-        onMeta: attachMessageId,
-        onAdditionalInfo: appendAdditionalInfo,
+        onMessage: (chunk) => {
+          // 正文到达立即清进度；只接受当前会话的当前请求
+          if (!isCurrent()) return;
+          setProgressStage(null);
+          appendAssistantChunk(chunk);
+        },
+        onMeta: (meta) => {
+          if (isCurrent()) attachMessageId(meta);
+        },
+        onAdditionalInfo: (info) => {
+          if (isCurrent()) appendAdditionalInfo(info);
+        },
+        onProgress: (stage) => {
+          if (isCurrent()) setProgressStage(stage);
+        },
         onInterrupt: (interrupt) => {
+          if (!isCurrent()) return;
+          setProgressStage(null);
           setPendingInterrupt(interrupt);
           removeEmptyAssistantMessage();
         },
-      });
-      setThreads((current) =>
-        current.map((thread) =>
-          thread.id === threadId
-            ? { ...thread, title: thread.title === '保险咨询' ? content.slice(0, 20) : thread.title }
-            : thread,
-        ),
-      );
+      }, { signal: controller.signal });
+      if (isCurrent()) {
+        setThreads((current) =>
+          current.map((thread) =>
+            thread.id === threadId
+              ? { ...thread, title: thread.title === '保险咨询' ? content.slice(0, 20) : thread.title }
+              : thread,
+          ),
+        );
+      }
     } catch (reason) {
+      if (stream) {
+        if (!isCurrentStream(stream)) return;
+      } else if (requestSeqRef.current !== startSeq) {
+        return;
+      }
       if (isUnauthorized(reason)) {
         onSessionExpired();
         return;
       }
-      setError(reason instanceof Error ? reason.message : '消息发送失败');
-      setMessages((current) => current.filter((item) => item.content !== ''));
+      const failureMessage = reason instanceof Error ? reason.message : '消息发送失败';
+      removeEmptyAssistantMessage();
+      if (stream && reason instanceof StreamInterruptedError) {
+        // 收到 done 前断流：重新拉取该会话历史与待确认状态，避免停留在半截回答；
+        // loadMessages 会清空 error，恢复后再提示本次断流
+        await loadMessages(stream.threadId);
+        if (isCurrentStream(stream)) setError(failureMessage);
+      } else {
+        setError(failureMessage);
+      }
     } finally {
-      setSending(false);
+      if (stream) {
+        if (streamAbortRef.current === stream.controller) {
+          streamAbortRef.current = null;
+        }
+        if (isCurrentStream(stream)) {
+          setSending(false);
+          setProgressStage(null);
+        }
+      } else if (requestSeqRef.current === startSeq) {
+        setSending(false);
+        setProgressStage(null);
+      }
     }
   }
 
   async function submitDecision(action: 'approve' | 'reject', reason?: string) {
-    if (!activeThreadId || sending) return;
+    if (!activeThreadId || sending || loadingThreads || loadingMessagesRef.current) return;
     const decision =
       action === 'approve'
         ? { action: 'approve' }
@@ -332,6 +497,12 @@ export function AdvisorPage({ session, onBack, onSessionExpired, onApplyProduct 
     setPendingInterrupt(null);
     setSending(true);
     setError(null);
+    setProgressStage(null);
+    const threadId = activeThreadId;
+    const stream = { ...beginStream(), threadId };
+    const { controller } = stream;
+    const isCurrent = () => isCurrentStream(stream);
+    localMessageEpochRef.current += 1;
     setMessages((current) => [
       ...current,
       {
@@ -341,24 +512,52 @@ export function AdvisorPage({ session, onBack, onSessionExpired, onApplyProduct 
       { role: 'assistant', content: '' },
     ]);
     try {
-      await streamChat(session, activeThreadId, { decision }, {
-        onMessage: appendAssistantChunk,
-        onMeta: attachMessageId,
-        onAdditionalInfo: appendAdditionalInfo,
+      await streamChat(session, threadId, { decision }, {
+        onMessage: (chunk) => {
+          if (!isCurrent()) return;
+          setProgressStage(null);
+          appendAssistantChunk(chunk);
+        },
+        onMeta: (meta) => {
+          if (isCurrent()) attachMessageId(meta);
+        },
+        onAdditionalInfo: (info) => {
+          if (isCurrent()) appendAdditionalInfo(info);
+        },
+        onProgress: (stage) => {
+          if (isCurrent()) setProgressStage(stage);
+        },
         onInterrupt: (interrupt) => {
+          if (!isCurrent()) return;
+          setProgressStage(null);
           setPendingInterrupt(interrupt);
           removeEmptyAssistantMessage();
         },
-      });
+      }, { signal: controller.signal });
     } catch (reason) {
+      if (!isCurrent()) return;
       if (isUnauthorized(reason)) {
         onSessionExpired();
         return;
       }
-      setError(reason instanceof Error ? reason.message : '操作提交失败');
+      const failureMessage = reason instanceof Error ? reason.message : '操作提交失败';
       removeEmptyAssistantMessage();
+      if (reason instanceof StreamInterruptedError) {
+        // 提前断流：重新拉取历史与待确认状态（保存结果以服务端为准）；
+        // loadMessages 会清空 error，恢复后再提示本次断流
+        await loadMessages(threadId);
+        if (isCurrent()) setError(failureMessage);
+      } else {
+        setError(failureMessage);
+      }
     } finally {
-      setSending(false);
+      if (streamAbortRef.current === controller) {
+        streamAbortRef.current = null;
+      }
+      if (isCurrent()) {
+        setSending(false);
+        setProgressStage(null);
+      }
     }
   }
 
@@ -478,7 +677,11 @@ export function AdvisorPage({ session, onBack, onSessionExpired, onApplyProduct 
                           setSelectedSource({ source, answerContent })
                         }
                       />
-                    ) : '正在整理回复...'}
+                    ) : sending && progressStage ? (
+                      PROGRESS_LABELS[progressStage]
+                    ) : (
+                      '正在整理回复...'
+                    )}
                   </div>
                   {message.role === 'assistant' && message.id && message.content ? (
                     <div className="chat-feedback">
@@ -522,7 +725,7 @@ export function AdvisorPage({ session, onBack, onSessionExpired, onApplyProduct 
               value={input}
               autoSize={{ minRows: 1, maxRows: 4 }}
               placeholder="描述你的保险需求，例如：30岁，有医保，预算每年3000元，想配置医疗险和重疾险"
-              disabled={sending}
+              disabled={sending || loadingThreads || loadingMessages}
               onChange={(event) => setInput(event.target.value)}
               onPressEnter={(event) => {
                 if (!event.shiftKey) {
@@ -531,7 +734,13 @@ export function AdvisorPage({ session, onBack, onSessionExpired, onApplyProduct 
                 }
               }}
             />
-            <Button type="primary" icon={<SendOutlined />} loading={sending} onClick={() => void sendMessage()}>
+            <Button
+              type="primary"
+              icon={<SendOutlined />}
+              loading={sending}
+              disabled={loadingThreads || loadingMessages}
+              onClick={() => void sendMessage()}
+            >
               发送
             </Button>
           </div>
@@ -1267,6 +1476,13 @@ function normalizeHistoryMessages(messages: ChatMessage[]): ChatMessage[] {
 
 function isUnauthorized(reason: unknown): boolean {
   return reason instanceof ApiError && reason.status === 401;
+}
+
+function isAbortError(reason: unknown): boolean {
+  return (
+    (reason instanceof DOMException && reason.name === 'AbortError') ||
+    (typeof reason === 'object' && reason !== null && (reason as { name?: unknown }).name === 'AbortError')
+  );
 }
 
 function formatThreadTime(value: string): string {

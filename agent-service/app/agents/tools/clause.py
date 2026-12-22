@@ -10,6 +10,7 @@ from langchain.tools import ToolRuntime, tool
 from langchain_core.messages import HumanMessage
 from langgraph.config import get_stream_writer
 
+from app.agents.progress import emit_progress
 from app.agents.schemas import InsuranceAgentContext
 from app.rag.capture import record_contexts
 from app.rag.models import ParentChunk
@@ -44,8 +45,9 @@ async def _search_clauses(
 ) -> dict[str, dict] | None:
     """检索条款并组装编号片段；没有命中返回None"""
 
-    from app.rag import retriever
+    from app.rag import get_retriever
 
+    retriever = get_retriever()
     chunks: list[ParentChunk] = await retriever.retrieve(
         query, k, product_id, key_query=key_query
     )
@@ -67,9 +69,9 @@ async def _search_clauses(
 async def retrieve_insurance_clause(
     query: str,
     product_name: str,
+    runtime: ToolRuntime[InsuranceAgentContext],
     k: int = 5,
     product_id: int | None = None,
-    runtime: ToolRuntime[InsuranceAgentContext] | None = None,
 ) -> str:
     """查询指定保险产品的条款内容。
 
@@ -97,6 +99,8 @@ async def retrieve_insurance_clause(
 
     # 2.检索并组装编号片段 {"ref-001": {"content": ""}}
     # 缓存定位优先用用户原话：同一问题重复问时，模型生成的query可能措辞不同
+    # 产品解析完成、真正开始检索时才报告进度，避免把"确认产品名"也当成检索
+    emit_progress("retrieval")
     sources = await _search_clauses(
         query, k, resolved_id, key_query=_last_user_text(runtime)
     )

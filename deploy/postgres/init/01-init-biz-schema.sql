@@ -828,3 +828,15 @@ UPDATE users
 SET password_hash = '$argon2id$v=19$m=65536,t=3,p=4$iSr15GK0e6mOz32GQxuwaQ$QEBOkAedSEwkyxsDWJNDr4ZqI0Qlox1hU7drPL46DUM'
 WHERE id = 1
   AND password_hash LIKE '$2a$%';
+
+-- ==== V15__insurance_plan_idempotency.sql ====
+-- 方案确认的业务幂等键：同一次确认重试时复用已保存方案，数据库只保留一份；
+-- 唯一索引只约束非空键，兼容历史上没有幂等键的方案
+ALTER TABLE insurance_plans
+    ADD COLUMN IF NOT EXISTS idempotency_key VARCHAR(64);
+
+CREATE UNIQUE INDEX IF NOT EXISTS uk_insurance_plans_idempotency
+    ON insurance_plans(idempotency_key)
+    WHERE idempotency_key IS NOT NULL;
+
+COMMENT ON COLUMN insurance_plans.idempotency_key IS '方案保存业务幂等键（稳定哈希，防止确认重试重复落库）';

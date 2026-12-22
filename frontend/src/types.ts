@@ -45,6 +45,9 @@ export interface RegisterPayload {
   display_name?: string;
 }
 
+// 后端真实执行阶段的固定进度；解析时按同一白名单二次校验
+export type ProgressStage = 'processing' | 'retrieval' | 'calculation' | 'review';
+
 export interface ChatThread {
   id: string;
   title: string;

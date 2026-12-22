@@ -7,11 +7,9 @@
 """
 
 import asyncio
-import importlib.util
+import importlib
 import json
-import pathlib
 import sys
-import types
 from types import SimpleNamespace
 from typing import Any
 from uuid import uuid4
@@ -41,6 +39,7 @@ from app.agents.output_safety import (
     verify_reviewed_answer,
 )
 from app.core.idempotency import ACQUIRED, TurnLease
+from app.agents.progress import emit_progress
 from app.agents.safety import RISK_DISCLAIMER, SEVERE_NOTICE, content_digest, safety_node
 from app.agents.schemas import (
     InsuranceAgentContext,
@@ -53,8 +52,9 @@ from app.modules.chat_thread.service import ChatThreadService
 
 # 与 orchestrator.human_handoff_node 相同的固定话术
 HANDOFF_REPLY = (
-    "您的需求已记录。当前尚未接入真实人工客服，本次不会自动转接，"
-    "请通过保险公司官方客服热线或线下网点处理。"
+    "当前尚未接入真实人工客服，本次不会自动转接。"
+    "如需投诉、处理实际理赔争议或进一步人工协助，"
+    "请通过保险公司官方客服热线或线下网点办理。"
 )
 FIXED_GREETING = "您好，我是您的保险顾问，可以帮您咨询产品、推荐方案或办理理赔。"
 GREETING_TAG = "固定问候"
@@ -268,8 +268,9 @@ def message_texts(events):
     return [event.data for event in events if event.event == "message"]
 
 
-def event_kinds(events):
-    return [event.event for event in events]
+def event_kinds(events, *, include_progress=False):
+    # 既有断言检查业务事件顺序；进度用例显式检查完整序列。
+    return [event.event for event in events if include_progress or event.event != "progress"]
 
 
 def all_text(events):
@@ -789,8 +790,12 @@ class TestFailureLeaseSemantics:
         assert isolated_outlets.memory == []
 
     def test_client_cancel_after_graph_started_keeps_idempotency(self, monkeypatch):
-        # 图已执行、回答已下发后客户端断开：不删除幂等键，避免重试重复执行
-        service, _ = make_service("一款正常回答")
+        # 首条进度到达时图已启动，但最终状态尚未读取：关闭必须中止流并释放租约。
+        agent = FakeAuditedAgent(lambda turn_id: audited_values("一款正常回答", turn_id))
+        agent.stream = _ProgressStream([
+            {"method": "custom", "params": {"data": {"type": "progress", "stage": "processing"}}}
+        ])
+        service = service_with(agent)
         guard = RecordingGuard()
         monkeypatch.setattr(chat_service_module, "chat_guard", guard)
         request = ChatRequest(thread_id=uuid4(), message="问题")
@@ -803,7 +808,8 @@ class TestFailureLeaseSemantics:
 
         event = asyncio.run(run())
 
-        assert event.event == "message"
+        assert event.event == "progress"
+        assert agent.stream.aborted is True
         assert guard.released == 1
         assert guard.rollbacks == [False]
 
@@ -981,11 +987,7 @@ def production_graph_routes(monkeypatch, router):
 
 
 def _import_production_orchestrator():
-    """导入生产主Graph模块，并隔离真实Milvus连接
-
-    app.rag 包在导入时连接向量库；这里用一个只带 __path__ 的桩替换包本身，
-    子模块（capture/models）仍从真实目录加载。
-    """
+    """导入生产主Graph模块；模型构造替换成导入期替身（导入本身不连接 Milvus）"""
 
     if "app.agents.orchestrator" in sys.modules:
         return importlib.import_module("app.agents.orchestrator")
@@ -994,11 +996,6 @@ def _import_production_orchestrator():
     original = chat_models.init_chat_model
     chat_models.init_chat_model = lambda *args, **kwargs: _ImportStubModel()
     try:
-        spec = importlib.util.find_spec("app.rag")
-        stub = types.ModuleType("app.rag")
-        stub.__path__ = [str(pathlib.Path(spec.origin).parent)]
-        stub.__package__ = "app.rag"
-        sys.modules["app.rag"] = stub
         return importlib.import_module("app.agents.orchestrator")
     finally:
         chat_models.init_chat_model = original
@@ -1052,6 +1049,22 @@ class TestProductionGraph:
         assert RAW_PHONE not in all_text(events)
         assert production_graph.routed == ["recommendation_plan"]
 
+    def test_sensitive_consultation_explanation_passes_review(self, production_graph):
+        # 健康告知/既往症的一般合规解释应正常下发，而不是被路由转人工或被安全节点替换
+        explanation = (
+            "健康告知需要如实填写既往症和体检异常情况，"
+            "能否承保由保险公司核保结果决定，不同产品的健康告知要求不同。"
+            "具体产品的健康告知和承保条件，可以帮您查询对应条款确认。"
+        )
+        production_graph.scripts["recommendation_plan"].script.extend([explanation])
+
+        events = turn(
+            production_graph.service, uuid4(), message="我有既往症还能买吗，健康告知怎么写"
+        )
+
+        assert message_texts(events) == [explanation]
+        assert production_graph.routed[-1] == "recommendation_plan"
+
     def test_handoff_route_reply_passes_and_states_no_real_agent(self, production_graph):
         production_graph.set_route("human_handoff")
         events = turn(production_graph.service, uuid4(), message="我要投诉")
@@ -1059,6 +1072,9 @@ class TestProductionGraph:
         (text,) = message_texts(events)
         assert text == HANDOFF_REPLY
         assert "尚未接入真实人工客服" in text
+        # 不再宣称已记录需求或已建工单
+        assert "您的需求已记录" not in text
+        assert "工单" not in text
 
     def test_severe_answer_ends_turn_without_handoff_loop(self, production_graph):
         production_graph.scripts["recommendation_plan"].script.extend(["放心，不用健康告知，直接投保就行"])
@@ -1071,3 +1087,158 @@ class TestProductionGraph:
         ai_messages = [m for m in values["messages"] if isinstance(m, AIMessage) and m.text]
         assert [m.text for m in ai_messages] == [SEVERE_NOTICE]
         assert values["active_workflow"] == "human_handoff"
+
+
+class _ProgressStream(FakeStream):
+    """按脚本回放自定义事件，用于验证进度白名单与转发时序"""
+
+    def __init__(self, events):
+        super().__init__()
+        self._events = events
+
+    async def __aiter__(self):
+        for item in self._events:
+            yield item
+
+
+def progress_stages(events):
+    return [event.data["stage"] for event in events if event.event == "progress"]
+
+
+class TestProgressEvents:
+    """真实执行阶段的进度：白名单、去重、实时先于最终回答，且不夹带生成内容"""
+
+    def test_progress_is_whitelisted_deduped_and_sent_before_answer(self):
+        raw_progress_text = "原始生成内容与工具参数都不能出口"
+        agent = FakeAuditedAgent(
+            lambda turn_id: audited_values("已审核的回答", turn_id)
+        )
+        agent.stream = _ProgressStream(
+            [
+                {
+                    "method": "custom",
+                    "params": {
+                        "data": {
+                            "type": "progress",
+                            "stage": "retrieval",
+                            "text": raw_progress_text,
+                            "args": {"phone": RAW_PHONE},
+                        }
+                    },
+                },
+                # 连续重复阶段只保留一条
+                {"method": "custom", "params": {"data": {"type": "progress", "stage": "retrieval"}}},
+                {"method": "custom", "params": {"data": {"type": "progress", "stage": "calculation"}}},
+                # 计算后再次检索：允许更新回检索
+                {"method": "custom", "params": {"data": {"type": "progress", "stage": "retrieval"}}},
+                # 未知阶段与额外字段都不出口
+                {"method": "custom", "params": {"data": {"type": "progress", "stage": "unknown"}}},
+                {
+                    "method": "messages",
+                    "params": {"data": [{"event": "message-finish", "usage": {"input_tokens": 3, "output_tokens": 2}}]},
+                },
+            ]
+        )
+
+        events = turn(service_with(agent), uuid4(), message="问题")
+
+        assert event_kinds(events, include_progress=True) == [
+            "progress",
+            "progress",
+            "progress",
+            "message",
+            "done",
+        ]
+        assert progress_stages(events) == ["retrieval", "calculation", "retrieval"]
+        # 只转发固定 stage 字段
+        assert all(event.data == {"stage": event.data["stage"]} for event in events if event.event == "progress")
+        # 进度实时先于最终回答到达
+        first_message = next(i for i, event in enumerate(events) if event.event == "message")
+        assert all(
+            i < first_message for i, event in enumerate(events) if event.event == "progress"
+        )
+        assert raw_progress_text not in all_text(events)
+        assert RAW_PHONE not in all_text(events)
+
+    def test_real_tool_reports_retrieval_but_not_unexecuted_calculation(self, monkeypatch):
+        # 导入生产主Graph（导入期不连接 Milvus），直接使用生产条款工具
+        _import_production_orchestrator()
+        import app.agents.tools.clause as clause_module
+        from langchain_core.utils.function_calling import convert_to_openai_tool
+
+        # 真模型绑定工具时会生成 JSON Schema；runtime 必须作为内部注入参数排除。
+        specification = convert_to_openai_tool(clause_module.retrieve_insurance_clause)
+        assert "runtime" not in specification["function"]["parameters"]["properties"]
+
+        async def fake_resolve(product_name):
+            return 1
+
+        async def fake_search(query, k, product_id, key_query=None):
+            return {
+                "ref-001": {
+                    "product_id": 1,
+                    "clause_name": "测试医疗险条款",
+                    "section_path": "1",
+                    "content": "等待期为180天。",
+                }
+            }
+
+        monkeypatch.setattr(clause_module, "_resolve_product_id", fake_resolve)
+        monkeypatch.setattr(clause_module, "_search_clauses", fake_search)
+        monkeypatch.setattr(clause_module, "record_contexts", lambda contexts: None)
+
+        model = ScriptedFakeModel(
+            script=[
+                text_and_tool(
+                    "", "retrieve_insurance_clause", {"query": "等待期", "product_name": "测试医疗险"}
+                ),
+                "等待期为180天。[ref-001]",
+            ]
+        )
+
+        async def route_node(state: InsuranceAgentState, runtime: Runtime[InsuranceAgentContext]):
+            emit_progress("processing")
+            return Command(update={"active_workflow": "recommendation_plan"}, goto="advisor")
+
+        builder = StateGraph(InsuranceAgentState, context_schema=InsuranceAgentContext)
+        builder.add_node("route", route_node)
+        builder.add_node(
+            "advisor",
+            create_agent(
+                model,
+                tools=[clause_module.retrieve_insurance_clause],
+                checkpointer=True,
+                context_schema=InsuranceAgentContext,
+                system_prompt="测试用子Agent",
+            ),
+        )
+        builder.add_node("safety", safety_node)
+        builder.add_edge(START, "route")
+        builder.add_edge("advisor", "safety")
+        graph = builder.compile(checkpointer=InMemorySaver())
+        service = ChatService(session=None, agent=graph)
+        service.repository = FakeRepository()
+
+        events = turn(service, uuid4(), message="等待期多久")
+
+        # 完整序列：真实工具阶段出现，未执行的保费计算阶段不出现
+        assert event_kinds(events, include_progress=True) == [
+            "progress",
+            "progress",
+            "progress",
+            "message",
+            "additional_info",
+            "done",
+        ]
+        assert progress_stages(events) == ["processing", "retrieval", "review"]
+        assert "calculation" not in progress_stages(events)
+
+    def test_main_graph_reports_route_and_review(self, production_graph):
+        production_graph.scripts["recommendation_plan"].script.extend(["普通回答"])
+
+        events = turn(production_graph.service, uuid4(), message="推荐产品")
+
+        # 主图真实经过 route 与 safety：进度先于最终回答
+        assert event_kinds(events, include_progress=True) == ["progress", "progress", "message", "done"]
+        assert progress_stages(events) == ["processing", "review"]
+        assert message_texts(events) == ["普通回答"]
